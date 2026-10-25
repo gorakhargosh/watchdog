@@ -240,15 +240,64 @@ def test_shell_command_custom_shell_and_cwd():
 @pytest.mark.parametrize(
     ("event", "expected"),
     [
-        (FileModifiedEvent("foo/bar.baz"), 'echo "modified file foo/bar.baz"'),
-        (FileMovedEvent("foo/bar.baz", "foo/qux.baz"), 'echo "moved file from foo/bar.baz to foo/qux.baz"'),
+        (FileModifiedEvent("foo/bar.baz"), "modified file foo/bar.baz"),
+        (FileMovedEvent("foo/bar.baz", "foo/qux.baz"), "moved file from foo/bar.baz to foo/qux.baz"),
     ],
 )
-def test_shell_command_default_command(event, expected):
-    with patch("subprocess.Popen") as mocked_popen:
-        trick = ShellCommandTrick(None, wait_for_process=True)
-        trick.on_any_event(event)
-        mocked_popen.assert_called_once_with(expected, shell=True, executable=None, cwd=None)
+def test_shell_command_default_command(event, expected, capfd):
+    # With no command configured the event is printed directly instead of
+    # spawning ``echo`` through a shell, so a file name cannot be interpreted
+    # as a command on that path either.
+    trick = ShellCommandTrick(None, wait_for_process=True)
+    trick.on_any_event(event)
+    captured = capfd.readouterr()
+    assert expected in captured.out
+
+
+@pytest.mark.skipif(
+    platform.is_windows(),
+    reason="POSIX-specific: tests shell metacharacter handling",
+)
+def test_shell_command_subprocess_injection_not_executed(tmpdir):
+    # Regression test: a file name containing shell metacharacters must not be
+    # interpreted as a command (see #1163 and #1181).
+    marker = tmpdir.join("pwned.txt")
+    src_path = str(tmpdir.join(f"$(touch {marker})"))
+    command = f'{sys.executable} -c "import sys; sys.exit(0)" ${{watch_src_path}}'
+    trick = ShellCommandTrick(command, wait_for_process=True)
+    trick.on_any_event(FileModifiedEvent(src_path))
+    assert not marker.check()
+    assert trick.process.returncode == 0
+
+
+@pytest.mark.skipif(
+    not platform.is_windows(),
+    reason="Windows-specific: verifies spaced paths survive shlex.split(posix=False)",
+)
+def test_shell_command_windows_path_with_spaces_is_single_argument(tmpdir, capfd):
+    # Regression test: on Windows the substituted path must be quoted before
+    # ``shlex.split(posix=False)``, which splits on spaces but preserves
+    # backslashes. Without the quotes, ``C:\Users\me\My Documents\a.txt`` is
+    # torn into two argv tokens.
+    src_path = str(tmpdir.join("My Documents\\a.txt"))
+    command = f'{sys.executable} -c "import sys; print(sys.argv[1])" ${{watch_src_path}}'
+    trick = ShellCommandTrick(command, wait_for_process=True)
+    trick.on_any_event(FileModifiedEvent(src_path))
+    captured = capfd.readouterr()
+    assert captured.out.strip() == src_path
+
+
+@pytest.mark.skipif(
+    platform.is_windows(),
+    reason="POSIX-specific: tests single-argument path handling",
+)
+def test_shell_command_path_with_spaces_is_single_argument(tmpdir):
+    output = tmpdir.join("arg.txt")
+    src_path = str(tmpdir.join("file with spaces.txt"))
+    command = f"{sys.executable} -c \"import sys; open('{output}', 'w').write(sys.argv[1])\" ${{watch_src_path}}"
+    trick = ShellCommandTrick(command, wait_for_process=True)
+    trick.on_any_event(FileModifiedEvent(src_path))
+    assert output.read() == src_path
 
 
 def test_auto_restart_not_happening_on_file_opened_event(tmpdir, capfd):
