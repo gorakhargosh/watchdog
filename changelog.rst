@@ -58,6 +58,7 @@ Changelog
 - [dirsnapshot] Detect replacements at the same path when an inode is reused but the entry type or available birth time changes, instead of missing the replacement or reporting it as a modification. (`#1464 <https://github.com/gorakhargosh/watchdog/pull/1464>`__, thanks to @anticipate218)
 - [dirsnapshot] Fix false move detection on inode recycling by verifying file type, birth time, and nanosecond stat invariants. (`#992 <https://github.com/gorakhargosh/watchdog/issues/992>`__, `#303 <https://github.com/gorakhargosh/watchdog/issues/303>`__ Thanks to @prateek-dagar)
 - [watchmedo] Without ``--command``, ``shell-command`` printed every event as "<type> <object> from <src> to" with an empty destination. It now prints the destination for moved events only. (`#1448 <https://github.com/gorakhargosh/watchdog/pull/1448>`__, thanks to @Kernel-Hunter)
+- [watchmedo] ``AutoRestartTrick.stop()`` now waits for an in-flight restart and joins the ``ProcessWatcher`` it actually stopped, so a restart racing with the stop can no longer leave a watcher thread and its subprocess running. (`#1291 <https://github.com/gorakhargosh/watchdog/issues/1291>`__, thanks to @Skeletor-Pirate)
 - [ci] Run the test suite in FreeBSD 14 (kqueue, also on free-threaded 3.13t) and FreeBSD 15 (inotify) VMs on pull requests. (`#1445 <https://github.com/gorakhargosh/watchdog/pull/1445>`__, thanks to @karolyi)
 
 7.1.0
