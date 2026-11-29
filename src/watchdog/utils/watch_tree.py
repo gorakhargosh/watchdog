@@ -61,21 +61,10 @@ class WatchTree(Generic[DescriptorT]):
     def find_node_by_path(self, path: bytes) -> DirNode[DescriptorT] | None:
         if self.root is None:
             return None
-        norm_path = os.path.normpath(path)
-        norm_root = os.path.normpath(self.root_path)
-        if norm_path == norm_root:
-            return self.root
+        parts = self._relative_parts(path)
+        if parts is None:
+            return None
 
-        sep = os.path.sep.encode()
-        if norm_root == sep:
-            rel = norm_path[len(sep) :]
-        else:
-            prefix = norm_root + sep
-            if not norm_path.startswith(prefix):
-                return None
-            rel = norm_path[len(prefix) :]
-
-        parts = [p for p in rel.split(sep) if p]
         curr = self.root
         for part in parts:
             child = curr.children.get(part)
@@ -84,29 +73,34 @@ class WatchTree(Generic[DescriptorT]):
             curr = child
         return curr
 
-    def insert_node(self, path: bytes, wd: DescriptorT) -> DirNode[DescriptorT] | None:
+    def _relative_parts(self, path: bytes) -> list[bytes] | None:
         norm_path = os.path.normpath(path)
         norm_root = os.path.normpath(self.root_path)
         if norm_path == norm_root:
+            return []
+
+        sep = os.path.sep.encode()
+        if norm_root == os.curdir.encode():
+            prefix = b""
+        elif norm_root.endswith(sep):
+            prefix = norm_root
+        else:
+            prefix = norm_root + sep
+        if not norm_path.startswith(prefix) or os.path.isabs(norm_path) != os.path.isabs(norm_root):
+            return None
+        return [p for p in norm_path[len(prefix) :].split(sep) if p]
+
+    def insert_node(self, path: bytes, wd: DescriptorT) -> DirNode[DescriptorT] | None:
+        parts = self._relative_parts(path)
+        if parts is None:
+            logger.warning("Path %r is not under watched root %r", path, self.root_path)
+            return None
+        if not parts:
             if self.root is None:
                 self.root = DirNode(name=b"", wd=wd, parent=None)
             else:
                 self.root.wd = wd
             self.nodes_by_wd[wd] = self.root
-            return self.root
-
-        sep = os.path.sep.encode()
-        if norm_root == sep:
-            rel = norm_path[len(sep) :]
-        else:
-            prefix = norm_root + sep
-            if not norm_path.startswith(prefix):
-                logger.warning("Path %r is not under watched root %r", path, self.root_path)
-                return None
-            rel = norm_path[len(prefix) :]
-
-        parts = [p for p in rel.split(sep) if p]
-        if not parts:
             return self.root
 
         if self.root is None:
