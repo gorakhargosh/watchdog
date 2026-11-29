@@ -363,6 +363,23 @@ def test_schedule_defers_emitter_start() -> None:
         observer.join()
 
 
+def test_repeated_start_preserves_running_emitter() -> None:
+    class IdleEmitter(EventEmitter):
+        def queue_events(self, timeout: float) -> None:
+            self.stopped_event.wait(timeout)
+
+    observer = BaseObserver(IdleEmitter)
+    observer.schedule(FileSystemEventHandler(), "/path/to/watch")
+    emitter = next(iter(observer.emitters))
+
+    with observer:
+        with pytest.raises(RuntimeError, match="threads can only be started once"):
+            observer.start()
+
+        assert observer.emitters == {emitter}
+        assert emitter.is_alive()
+
+
 def test_lock_not_held_during_handler_dispatch() -> None:
     """User handler execution must not hold observer lock to avoid blocking schedule/unschedule."""
 

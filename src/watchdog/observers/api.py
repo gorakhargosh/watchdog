@@ -450,6 +450,9 @@ class BaseObserver(EventDispatcher):
         observer startup and concurrent :meth:`schedule` invocations (prevents #1044).
         """
         with self._lock:
+            if self.is_alive():
+                error = "threads can only be started once"
+                raise RuntimeError(error)
             super().start()
 
     def on_thread_start(self) -> None:
