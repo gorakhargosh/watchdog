@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from pathlib import Path
@@ -361,6 +362,24 @@ def test_schedule_defers_emitter_start() -> None:
     finally:
         observer.stop()
         observer.join()
+
+
+def test_repeated_start_preserves_running_emitter(caplog: pytest.LogCaptureFixture) -> None:
+    class IdleEmitter(EventEmitter):
+        def queue_events(self, timeout: float) -> None:
+            self.stopped_event.wait(timeout)
+
+    observer = BaseObserver(IdleEmitter)
+    observer.schedule(FileSystemEventHandler(), "/path/to/watch")
+    emitter = next(iter(observer.emitters))
+
+    with observer, caplog.at_level(logging.WARNING, logger="watchdog.observers.api"):
+        observer.start()
+
+        assert observer.is_alive()
+        assert observer.emitters == {emitter}
+        assert emitter.is_alive()
+        assert ("watchdog.observers.api", logging.WARNING, "Observer is already running") in caplog.record_tuples
 
 
 def test_lock_not_held_during_handler_dispatch() -> None:
