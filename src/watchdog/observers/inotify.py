@@ -706,7 +706,9 @@ class InotifyEmitter(EventEmitter):
             elif cls in {DirAttribEvent, FileAttribEvent}:
                 event_mask = Mask(event_mask | InotifyConstants.IN_ATTRIB)
             elif cls in {DirDeletedEvent, FileDeletedEvent}:
-                event_mask = Mask(event_mask | InotifyConstants.IN_DELETE)
+                # A move out is reported as a deletion. Listen to both halves
+                # of a move so renames within the watch can still be paired.
+                event_mask = Mask(event_mask | InotifyConstants.IN_DELETE | InotifyConstants.IN_MOVE)
             elif cls is FileClosedEvent:
                 event_mask = Mask(event_mask | InotifyConstants.IN_CLOSE_WRITE)
             elif cls is FileClosedNoWriteEvent:
