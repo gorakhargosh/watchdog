@@ -849,7 +849,7 @@ def test_observer_emits_dir_modified_on_delete_with_dir_modified_filter(tmp_path
 
 @pytest.mark.parametrize("event_type", [FileDeletedEvent, DirDeletedEvent])
 def test_deletion_filter_reports_moves_out_of_watch(
-    tmp_path: Path, event_type: type[FileDeletedEvent] | type[DirDeletedEvent]
+    tmp_path: Path, event_type: type[FileDeletedEvent | DirDeletedEvent]
 ) -> None:
     events: Queue[FileSystemEvent] = Queue()
 
