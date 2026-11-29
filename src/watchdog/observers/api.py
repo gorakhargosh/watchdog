@@ -448,12 +448,13 @@ class BaseObserver(EventDispatcher):
 
         Overrides :meth:`watchdog.utils.BaseThread.start` to guarantee atomicity between
         observer startup and concurrent :meth:`schedule` invocations (prevents #1044).
+        If the observer is already running, logs a warning and returns.
         """
         with self._lock:
-            if self.is_alive():
-                error = "threads can only be started once"
-                raise RuntimeError(error)
-            super().start()
+            if not self.is_alive():
+                super().start()
+                return
+        logger.warning("Observer is already running")
 
     def on_thread_start(self) -> None:
         """Start all scheduled emitters before the observer thread begins dispatching."""
