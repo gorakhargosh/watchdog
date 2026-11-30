@@ -614,8 +614,7 @@ class InotifyFD(BaseThread):
         if ignore_invalid_argument and err == errno.EINVAL:
             return  # ignore
 
-        if err != errno.EACCES:
-            raise OSError(err, os.strerror(err))
+        raise OSError(err, os.strerror(err))
 
     @staticmethod
     def _parse_event_buffer(event_buffer: bytes) -> Generator[tuple[WatchDescriptor, Mask, int, bytes]]:
