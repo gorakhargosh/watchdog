@@ -10,6 +10,7 @@ Changelog
 
 **Other Changes**
 
+- [ci] Build ``musllinux_1_1_*`` pure-Python wheels (``x86_64``, ``aarch64``, ``i686``, ``ppc64le``, ``s390x``, ``armv7l``) in the distribution builder workflow. (`#1517 <https://github.com/gorakhargosh/watchdog/pull/1517>`__, thanks to @dianatofficial)
 - [fsevents] Emit ``EventsLostEvent`` (with a warning log) when macOS FSEvents reports dropped events or a required rescan (``MustScanSubDirs``, ``UserDropped``, ``KernelDropped``, or ``EventIdsWrapped``), matching ``InotifyObserver`` and ``WindowsApiObserver``. (`#124 <https://github.com/gorakhargosh/watchdog/issues/124>`__, thanks to @prateek-dagar)
 - [fsevents] Report direct child directory creation, deletion and moves out of a non-recursive watch. Events for entries deeper in the watched tree remain filtered. (`#1491 <https://github.com/gorakhargosh/watchdog/issues/1491>`__, thanks to @FFspiky)
 - [inotify] A watch whose ``event_filter`` names ``FileAttribEvent`` or ``DirAttribEvent`` delivers those events again — the two classes had no kernel-mask mapping, so an attribute change such as ``chmod`` delivered nothing while filtered on — and a filter naming ``DirModifiedEvent`` no longer misses a deleted directory (``IN_DELETE`` joined its mask). (`#1502 <https://github.com/gorakhargosh/watchdog/issues/1502>`__, thanks to @rahul05ranjan)
