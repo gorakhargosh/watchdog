@@ -85,6 +85,9 @@
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/rahul05ranjan"><img src="https://avatars.githubusercontent.com/u/11793455?v=4?s=70" width="70px;" alt="Rahul"/><br /><sub><b>Rahul</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=rahul05ranjan" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/wissaaamm"><img src="https://avatars.githubusercontent.com/u/172216098?v=4?s=70" width="70px;" alt="Mohamed Brahim"/><br /><sub><b>Mohamed Brahim</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=wissaaamm" title="Code">💻</a></td>
     </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://www.kaggle.com/dianatofficial"><img src="https://avatars.githubusercontent.com/u/117314840?v=4?s=70" width="70px;" alt="Mohammad javad Dianat"/><br /><sub><b>Mohammad javad Dianat</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=dianatofficial" title="Code">💻</a></td>
+    </tr>
   </tbody>
 </table>
 
