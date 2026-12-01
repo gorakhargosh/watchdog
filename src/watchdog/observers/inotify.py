@@ -6,6 +6,7 @@
 :author: Tim Cuthbertson <tim+github@gfxmonk.net>
 :author: Mickaël Schoentgen <contact@tiger-222.fr>
 :author: Joachim Coenen <joachimcoenen@icloud.com>
+:author: Prateek Dagar <prateek-dagar>
 :platforms: Linux 2.6.13+.
 
 .. ADMONITION:: About system requirements
@@ -68,11 +69,12 @@ Some extremely useful articles and documentation:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import threading
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING
 
 from watchdog.events import (
     DirAttribEvent,
@@ -80,6 +82,7 @@ from watchdog.events import (
     DirDeletedEvent,
     DirModifiedEvent,
     DirMovedEvent,
+    EventsLostEvent,
     FileAttribEvent,
     FileClosedEvent,
     FileClosedNoWriteEvent,
@@ -89,6 +92,8 @@ from watchdog.events import (
     FileMovedEvent,
     FileOpenedEvent,
     FileSystemEvent,
+    FileSystemEventHandler,
+    _select_event_type,
     generate_sub_created_events,
     generate_sub_moved_events,
 )
@@ -108,16 +113,19 @@ from watchdog.observers.inotify_move_event_grouper import (
     InotifyMoveEventGrouper,
     PathedInotifyEvent,
 )
+from watchdog.utils.watch_tree import INVALID_WATCH_DESCRIPTOR, DirNode, WatchTree
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from watchdog.events import FileSystemEventCtor
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
 
 logger = logging.getLogger(__name__)
 
-
-class FileSystemEventCtor(Protocol):
-    def __call__(self, src_path: bytes | str, dest_path: bytes | str = "") -> FileSystemEvent: ...
+_INVALID_WD = WatchDescriptor(INVALID_WATCH_DESCRIPTOR)
 
 
 @dataclass
@@ -158,12 +166,28 @@ class InotifyWatchGroup(WatchCallback):
 
     _is_active: bool = field(default=False, init=False)
 
-    _active_callbacks_by_watch: dict[WatchDescriptor, bytes] = field(default_factory=dict, init=False)
-    _active_callbacks_by_path: dict[bytes, WatchDescriptor] = field(default_factory=dict, init=False)
+    _tree: WatchTree[WatchDescriptor] = field(init=False)
+
+    @property
+    def _active_callbacks_by_watch(self) -> dict[WatchDescriptor, bytes]:
+        res: dict[WatchDescriptor, bytes] = {}
+        for wd in self._tree.watch_descriptors():
+            if path := self._tree.resolve_path(wd):
+                res[wd] = path
+        return res
+
+    @property
+    def _active_callbacks_by_path(self) -> dict[bytes, WatchDescriptor]:
+        res: dict[bytes, WatchDescriptor] = {}
+        for wd in self._tree.watch_descriptors():
+            if path := self._tree.resolve_path(wd):
+                res[path] = wd
+        return res
 
     def __post_init__(self) -> None:
         self.event_mask = InotifyWatchGroup.build_event_mask(self.event_mask, follow_symlink=self.follow_symlink)
         self._id = CallbackId(id(self))
+        self._tree = WatchTree(self.path)
         self._activate()
 
     @staticmethod
@@ -201,6 +225,14 @@ class InotifyWatchGroup(WatchCallback):
         """
         return self._move_event_grouper.read_event()
 
+    def on_events_lost(self) -> None:
+        """Queue the overflow behind the events read so far, once :meth:`on_queue_overflow` is done."""
+        with self._lock:
+            if not self.is_active:
+                return
+            overflow = InotifyEvent(_INVALID_WD, InotifyConstants.IN_Q_OVERFLOW, 0, b"")
+            self._move_event_grouper.put_event(PathedInotifyEvent(overflow, self.path))
+
     def on_watch_deleted(self, wd: WatchDescriptor) -> None:
         """Called when a watch that this callback is registered at is removed.
         This is the case when the watched object is deleted."""
@@ -214,11 +246,11 @@ class InotifyWatchGroup(WatchCallback):
         with self._lock:
             if not self.is_active:
                 return
-            self._move_event_grouper.discard_pending_events()
             if not self.is_recursive:
                 return
             logger.warning("Inotify queue overflowed; reconciling recursive watches below %r", self.path)
-            self._remove_callbacks(list(self._active_callbacks_by_watch))
+            self._remove_callbacks(self._tree.watch_descriptors())
+            self._tree.root = None
             try:
                 self._add_all_callbacks(self.path)
             except OSError:
@@ -253,6 +285,12 @@ class InotifyWatchGroup(WatchCallback):
                 move_dst_path = src_path
                 source_was_watched = move_src_path is not None and self._move_watches(move_src_path, move_dst_path)
                 if event.is_directory and self.is_recursive and not source_was_watched:
+                    # If an external directory moves over an existing watched directory,
+                    # remove the displaced destination node so its replacement can be watched.
+                    if (
+                        existing := self._tree.find_node_by_path(src_path)
+                    ) is not None and existing is not self._tree.root:
+                        self._remove_node_and_watches(existing, src_path)
                     # The source may have been seen before its watch was registered.
                     self._add_all_callbacks(src_path)
                     if move_src_path is not None:
@@ -261,7 +299,17 @@ class InotifyWatchGroup(WatchCallback):
                             if sub_src_path is not None:
                                 self._move_event_grouper.put_event(PathedInotifyEvent(sub_event, sub_src_path))
             elif event.is_create and event.is_directory and self.is_recursive:
+                # If a directory is recreated while an earlier move-out was pending,
+                # remove any stale watch state before adding the new directory watches.
+                if (
+                    (existing := self._tree.find_node_by_path(src_path)) is not None
+                    and existing is not self._tree.root
+                    and self._has_pending_moved_from(src_path)
+                ):
+                    self._remove_node_and_watches(existing, src_path)
                 self._add_all_callbacks(src_path)
+            elif event.is_delete and event.is_directory:
+                self._tree.detach_deleted_directory(src_path)
 
             self._move_event_grouper.put_event(PathedInotifyEvent(event, src_path))
 
@@ -275,13 +323,15 @@ class InotifyWatchGroup(WatchCallback):
         # HACK: We need to traverse the directory path recursively and simulate
         # events for newly  created subdirectories/files.
         # This will handle: mkdir -p foobar/blah/bar; touch foobar/afile
+        # TODO: Reconcile concurrent directory discovery with real
+        # inotify queue events to eliminate duplicate synthesized events and redundant add_callback calls.
         events = []
         for root, dirnames, filenames in os.walk(src_path, followlinks=self.follow_symlink):
-            wd_root = self._active_callbacks_by_path.get(root)
-            if wd_root is None:
+            if not (node := self._tree.find_node_by_path(root)):
                 # Not watched: it could not be, or it appeared after the watches were added (e.g. a copy
                 # still in progress) and its own queued IN_CREATE event will watch it and report its content
                 continue
+            wd_root = node.wd
 
             for dirname in dirnames:
                 mask = Mask(InotifyConstants.IN_CREATE | InotifyConstants.IN_ISDIR)
@@ -296,7 +346,8 @@ class InotifyWatchGroup(WatchCallback):
         """Removes all associated watches."""
         with self._lock:
             self._is_active = False
-            self._remove_callbacks(list(self._active_callbacks_by_watch))
+            self._remove_callbacks(self._tree.watch_descriptors())
+            self._tree.root = None
             self._move_event_grouper.close()
 
     def _activate(self) -> None:
@@ -307,35 +358,92 @@ class InotifyWatchGroup(WatchCallback):
             if self.is_active:  # maybe wwe can remove this check...
                 return
 
-            self._add_all_callbacks(self.path)
+            try:
+                self._add_all_callbacks(self.path)
+            except OSError:
+                self._remove_callbacks(self._tree.watch_descriptors())
+                raise
             self._is_active = True
 
     # Non-synchronized methods:
 
     def _build_event_source_path(self, event: InotifyEvent) -> bytes | None:
-        watched_path = self._active_callbacks_by_watch.get(event.wd)
+        watched_path = self._tree.resolve_path(event.wd)
         if watched_path is None:
-            # investigate: can we *actually* get events for a WatchDescriptor that has already been removed?
             return None
         return os.path.join(watched_path, event.name) if event.name else watched_path  # avoid trailing slash
 
+    def _has_pending_moved_from(self, path: bytes) -> bool:
+        return self._move_event_grouper.has_pending_moved_from(path)
+
+    def _remove_node_and_watches(self, node: DirNode[WatchDescriptor], path: bytes) -> list[bytes]:
+        sub_paths, wds = self._tree.detach_subtree(node, path)
+        if wds:
+            self._remove_callbacks(wds)
+            self._move_event_grouper.purge_events_for_wds(set(wds))
+        return sub_paths
+
+    def remove_watched_directory(self, path: bytes) -> list[bytes]:
+        """Remove inotify watches for a directory and all its descendants, pruning them from the tree.
+
+        Returns the full paths of all descendant subdirectories removed.
+        """
+        # TODO: Synthetic file deletion events for files inside moved-out directories could be
+        # tracked if file nodes or subtree snapshotting are added to DirNode.
+        # TODO: Symlink alias disambiguation and multi-root watch descriptor deduplication.
+        with self._lock:
+            if self._move_event_grouper.has_pending_move_to_or_create(path):
+                return []
+
+            node = self._tree.find_node_by_path(path)
+            if node is None or node is self._tree.root:
+                return []
+
+            return self._remove_node_and_watches(node, path)
+
     def _move_watches(self, move_src_path: bytes, move_dst_path: bytes) -> bool:
         """Move all watches in the source tree and return whether the source was watched."""
-        moved_watch = self._active_callbacks_by_path.pop(move_src_path, None)
-        if moved_watch is not None:
-            self._active_callbacks_by_watch[moved_watch] = move_dst_path
-            self._active_callbacks_by_path[move_dst_path] = moved_watch
+        node = self._tree.find_node_by_path(move_src_path)
+        if node is None:
+            return False
 
-            # move all watches within this directory
-            move_src_prefix = move_src_path + os.path.sep.encode()
-            for path, wd in self._active_callbacks_by_path.copy().items():
-                if path.startswith(move_src_prefix):
-                    del self._active_callbacks_by_path[path]
-                    path = path.replace(move_src_path, move_dst_path, 1)
-                    self._active_callbacks_by_watch[wd] = path
-                    self._active_callbacks_by_path[path] = wd
+        if node is self._tree.root:
+            self.path = self._tree.root_path = move_dst_path
             return True
-        return False
+
+        norm_dst = os.path.normpath(move_dst_path)
+        new_name = os.path.basename(norm_dst)
+        new_parent_path = os.path.dirname(norm_dst)
+        new_parent = self._tree.find_node_by_path(new_parent_path)
+
+        if new_parent is None:
+            return False
+
+        # Guard against cyclic reparenting
+        curr: DirNode[WatchDescriptor] | None = new_parent
+        while curr:
+            if curr is node:
+                return False
+            curr = curr.parent
+
+        if node.parent is new_parent and node.name == new_name:
+            return True
+
+        # If a child with new_name already exists in new_parent, clean it up before reparenting
+        existing_child = new_parent.children.pop(new_name, None)
+        if existing_child and existing_child is not node:
+            self._remove_node_and_watches(existing_child, norm_dst)
+
+        # Detach from old parent
+        if node.parent is not None:
+            node.parent.children.pop(node.name, None)
+
+        # Reparent with new name
+        node.name = new_name
+        node.parent = new_parent
+        new_parent.children[new_name] = node
+
+        return True
 
     def _add_all_callbacks(self, path: bytes) -> None:
         """Adds a watch (optionally recursively) for the given directory path
@@ -361,15 +469,23 @@ class InotifyWatchGroup(WatchCallback):
         :param path:
             Path to monitor
         """
+        if (existing := self._tree.find_node_by_path(path)) is not None and existing.wd != _INVALID_WD:
+            return
         try:
             wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id)
-            self._active_callbacks_by_path[path] = wd
-            self._active_callbacks_by_watch[wd] = path
-        except OSError:
+            node = self._tree.insert_node(path, wd)
+            if node is None:
+                self._inotify_fd.remove_callbacks([(wd, self._id)])
+        except OSError as e:
             # Descendants may disappear or become inaccessible during recursive
             # registration, but a failure to watch the root must reach the caller.
             if path == self.path:
                 raise
+            # Running out of watches or instances leaves the rest of the tree unwatched.
+            if e.errno in {errno.ENOSPC, errno.EMFILE}:
+                if not self.is_active:
+                    raise
+                logger.warning("Unable to watch %r: %s", path, e)
 
     def _remove_callbacks(self, wds: list[WatchDescriptor]) -> None:
         """removes callbacks for the given paths.
@@ -382,23 +498,8 @@ class InotifyWatchGroup(WatchCallback):
             self._remove_watch_internally(wd)
 
     def _remove_watch_internally(self, wd: WatchDescriptor) -> None:
-        """Removes a watch descriptor from internal dicts."""
-        path = self._active_callbacks_by_watch.pop(wd)
-        wd2 = self._active_callbacks_by_path.pop(path)
-        if wd2 != wd:
-            # Oops. The path already belongs to a different wd. Put it back.
-            # This can happen, when events are sent slightly out of order.
-            self._active_callbacks_by_path[path] = wd2
-
-
-def _select_event_type(
-    dir_event: type[FileSystemEvent],
-    file_event: type[FileSystemEvent],
-    *,
-    is_directory: bool,
-) -> FileSystemEventCtor:
-    """selects the correct FileSystemEvent Type based on `is_directory` and returns it."""
-    return cast("FileSystemEventCtor", dir_event if is_directory else file_event)
+        """Removes a watch descriptor from internal tree."""
+        self._tree.remove_wd(wd)
 
 
 class InotifyEmitter(EventEmitter):
@@ -455,53 +556,38 @@ class InotifyEmitter(EventEmitter):
         if inotify is not None:
             inotify.deactivate()
 
-    def queue_events(self, timeout: Seconds, *, full_events: bool = False) -> None:
-        # If "full_events" is true, then the method will report unmatched move events as separate events
-        # This behavior is by default only called by a InotifyFullEmitter
-        #
+    def queue_events(self, timeout: Seconds) -> None:
         # Snapshot the watch group before the blocking read. Holding only a
         # local reference means on_thread_stop() can null self._inotify and
         # close the queue without this method raising AttributeError.
         with self._lock:
             inotify = self._inotify
         if inotify is None:
-            logger.error("InotifyEmitter.queue_events() called when the thread is inactive")
+            logger.debug("InotifyEmitter.queue_events() called when the thread is inactive")
             return
         event = inotify.read_event()
         if event is None:
             return
         with self._lock:
             if self._inotify is None:
-                logger.error("InotifyEmitter.queue_events() called when the thread is inactive")
+                logger.debug("InotifyEmitter.queue_events() called when the thread is inactive")
                 return
             self.build_and_queue_event(event)
 
-    def build_and_queue_event(self, event: GroupedInotifyEvent, *, full_events: bool = False) -> None:
+    def build_and_queue_event(self, event: GroupedInotifyEvent) -> None:
         """called for every event for each watch this callback is registered at."""
         cls: FileSystemEventCtor
         if not isinstance(event, PathedInotifyEvent):
             # we got a move event tuple
-            move_from, move_to = event
-            src_path = self._decode_path(move_from.path)
-            dest_path = self._decode_path(move_to.path)
-            cls = _select_event_type(DirMovedEvent, FileMovedEvent, is_directory=move_from.ev.is_directory)
-            self.queue_event(cls(src_path, dest_path))
-            self.queue_event(DirModifiedEvent(os.path.dirname(src_path)))
-            self.queue_event(DirModifiedEvent(os.path.dirname(dest_path)))
-            if move_from.ev.is_directory and self.watch.is_recursive:
-                for sub_moved_event in generate_sub_moved_events(src_path, dest_path):
-                    self.queue_event(sub_moved_event)
+            self._queue_move_pair_events(*event)
         else:
             src_path = self._decode_path(event.path)
+            # Directory events of a recursive watch also concern the subtree below the directory.
+            is_recursive_directory = event.ev.is_directory and self.watch.is_recursive
             if event.ev.is_moved_to:
-                if full_events:
-                    cls = _select_event_type(DirMovedEvent, FileMovedEvent, is_directory=event.ev.is_directory)
-                    self.queue_event(cls("", src_path))
-                else:
-                    cls = _select_event_type(DirCreatedEvent, FileCreatedEvent, is_directory=event.ev.is_directory)
-                    self.queue_event(cls(src_path))
+                self.queue_event(self._unmatched_moved_to_event(src_path, is_directory=event.ev.is_directory))
                 self.queue_event(DirModifiedEvent(os.path.dirname(src_path)))
-                if event.ev.is_directory and self.watch.is_recursive:
+                if is_recursive_directory:
                     for sub_created_event in generate_sub_created_events(src_path):
                         self.queue_event(sub_created_event)
             elif event.ev.is_attrib:
@@ -510,14 +596,15 @@ class InotifyEmitter(EventEmitter):
             elif event.ev.is_modify:
                 cls = _select_event_type(DirModifiedEvent, FileModifiedEvent, is_directory=event.ev.is_directory)
                 self.queue_event(cls(src_path))
-            elif event.ev.is_delete or (event.ev.is_moved_from and not full_events):
+            elif event.ev.is_delete:
                 cls = _select_event_type(DirDeletedEvent, FileDeletedEvent, is_directory=event.ev.is_directory)
                 self.queue_event(cls(src_path))
                 self.queue_event(DirModifiedEvent(os.path.dirname(src_path)))
-            elif event.ev.is_moved_from and full_events:
-                cls = _select_event_type(DirMovedEvent, FileMovedEvent, is_directory=event.ev.is_directory)
-                self.queue_event(cls(src_path, ""))
+            elif event.ev.is_moved_from:
+                self.queue_event(self._unmatched_moved_from_event(src_path, is_directory=event.ev.is_directory))
                 self.queue_event(DirModifiedEvent(os.path.dirname(src_path)))
+                if is_recursive_directory:
+                    self._queue_removed_subdirectory_events(event.path, self._moved_out_subdirectory_event)
             elif event.ev.is_create:
                 cls = _select_event_type(DirCreatedEvent, FileCreatedEvent, is_directory=event.ev.is_directory)
                 self.queue_event(cls(src_path))
@@ -526,6 +613,13 @@ class InotifyEmitter(EventEmitter):
                 cls = _select_event_type(DirDeletedEvent, FileDeletedEvent, is_directory=event.ev.is_directory)
                 self.queue_event(cls(src_path))
                 self.stop()
+            elif event.ev.is_queue_overflow:
+                self.queue_event(
+                    EventsLostEvent(
+                        self.watch.resolved_path if self.watch.is_file else src_path,
+                        is_directory=not self.watch.is_file,
+                    )
+                )
             elif not event.ev.is_directory:
                 if event.ev.is_open:
                     self.queue_event(FileOpenedEvent(src_path))
@@ -534,6 +628,46 @@ class InotifyEmitter(EventEmitter):
                     self.queue_event(DirModifiedEvent(os.path.dirname(src_path)))
                 elif event.ev.is_close_nowrite:
                     self.queue_event(FileClosedNoWriteEvent(src_path))
+
+    # How a move is reported when only one of its ends is watched. InotifyFullEmitter overrides these
+    # three methods to report a move with an empty source or destination path instead.
+
+    def _unmatched_moved_to_event(self, path: bytes | str, *, is_directory: bool) -> FileSystemEvent:
+        """Event for a path moved in from outside the watch: it is reported as created."""
+        cls = _select_event_type(DirCreatedEvent, FileCreatedEvent, is_directory=is_directory)
+        return cls(path)
+
+    def _unmatched_moved_from_event(self, path: bytes | str, *, is_directory: bool) -> FileSystemEvent:
+        """Event for a path moved out of the watch: it is reported as deleted."""
+        cls = _select_event_type(DirDeletedEvent, FileDeletedEvent, is_directory=is_directory)
+        return cls(path)
+
+    def _moved_out_subdirectory_event(self, path: bytes | str) -> FileSystemEvent:
+        """Synthetic event for each subdirectory of a directory moved out of the watch."""
+        return DirDeletedEvent(path, is_synthetic=True)
+
+    def _queue_move_pair_events(self, move_from: PathedInotifyEvent, move_to: PathedInotifyEvent) -> None:
+        """Queue the events for a move whose source and destination are both watched."""
+        src_path = self._decode_path(move_from.path)
+        dest_path = self._decode_path(move_to.path)
+        cls = _select_event_type(DirMovedEvent, FileMovedEvent, is_directory=move_from.ev.is_directory)
+        self.queue_event(cls(src_path, dest_path))
+        self.queue_event(DirModifiedEvent(os.path.dirname(src_path)))
+        self.queue_event(DirModifiedEvent(os.path.dirname(dest_path)))
+        if move_from.ev.is_directory and self.watch.is_recursive:
+            for sub_moved_event in generate_sub_moved_events(src_path, dest_path):
+                self.queue_event(sub_moved_event)
+
+    def _queue_removed_subdirectory_events(
+        self,
+        path: bytes,
+        make_event: Callable[[bytes | str], FileSystemEvent],
+    ) -> None:
+        """Stop watching the subdirectories of ``path`` and queue ``make_event(sub_path)`` for each of them."""
+        if self._inotify is None:
+            return
+        for sub_path in self._inotify.remove_watched_directory(path):
+            self.queue_event(make_event(self._decode_path(sub_path)))
 
     def _decode_path(self, path: bytes) -> bytes | str:
         """Decode path only if unicode string was passed to this emitter."""
@@ -547,8 +681,8 @@ class InotifyEmitter(EventEmitter):
         # Always listen to delete self
         event_mask = InotifyConstants.IN_DELETE_SELF
         if self.watch.is_recursive:
-            # New directories need watches even when creation events are filtered.
-            event_mask = Mask(event_mask | InotifyConstants.IN_CREATE)
+            # New and moved directories need watches even when creation/move events are filtered.
+            event_mask = Mask(event_mask | InotifyConstants.IN_CREATE | InotifyConstants.IN_MOVE)
 
         for cls in self._event_filter:
             if cls in {DirMovedEvent, FileMovedEvent}:
@@ -564,10 +698,13 @@ class InotifyEmitter(EventEmitter):
                         | InotifyConstants.IN_MODIFY
                         | InotifyConstants.IN_CREATE
                         | InotifyConstants.IN_CLOSE_WRITE
+                        | InotifyConstants.IN_DELETE
                     )
                 )
             elif cls is FileModifiedEvent:
                 event_mask = Mask(event_mask | InotifyConstants.IN_ATTRIB | InotifyConstants.IN_MODIFY)
+            elif cls in {DirAttribEvent, FileAttribEvent}:
+                event_mask = Mask(event_mask | InotifyConstants.IN_ATTRIB)
             elif cls in {DirDeletedEvent, FileDeletedEvent}:
                 event_mask = Mask(event_mask | InotifyConstants.IN_DELETE)
             elif cls is FileClosedEvent:
@@ -585,22 +722,59 @@ class InotifyFullEmitter(InotifyEmitter):
     Such move events will have a ``None`` value for the unmatched part.
     """
 
-    def build_and_queue_event(self, event: GroupedInotifyEvent, *, full_events: bool = True) -> None:
-        super().build_and_queue_event(event, full_events=full_events)
+    def _unmatched_moved_to_event(self, path: bytes | str, *, is_directory: bool) -> FileSystemEvent:
+        cls = _select_event_type(DirMovedEvent, FileMovedEvent, is_directory=is_directory)
+        return cls("", path)
+
+    def _unmatched_moved_from_event(self, path: bytes | str, *, is_directory: bool) -> FileSystemEvent:
+        cls = _select_event_type(DirMovedEvent, FileMovedEvent, is_directory=is_directory)
+        return cls(path, "")
+
+    def _moved_out_subdirectory_event(self, path: bytes | str) -> FileSystemEvent:
+        return DirMovedEvent(path, "", is_synthetic=True)
 
 
 class InotifyObserver(BaseObserver):
     """Observer thread that schedules watching directories and dispatches
     calls to event handlers.
+
+    The inotify reader is allocated on the first scheduled watch. Kernel
+    resource-limit errors are therefore raised by :meth:`schedule`.
     """
 
     def __init__(self, *, timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT, generate_full_events: bool = False) -> None:
-        self._inotify_fd = InotifyFD()
-        self._inotify_fd.start()
+        self._inotify_fd: InotifyFD | None = None
         cls = InotifyFullEmitter if generate_full_events else InotifyEmitter
-        super().__init__(cls, timeout=timeout, inotify_fd=self._inotify_fd)
+        super().__init__(cls, timeout=timeout)
+
+    def schedule(
+        self,
+        event_handler: FileSystemEventHandler,
+        path: str | Path,
+        *,
+        recursive: bool = False,
+        event_filter: list[type[FileSystemEvent]] | None = None,
+        follow_symlink: bool = False,
+    ) -> ObservedWatch:
+        # Empty observers need neither a kernel instance nor a reader thread.
+        # Allocate under the same lock as schedule/start so every emitter uses
+        # exactly one independent reader, including when watches are added concurrently.
+        with self._lock:
+            if self._inotify_fd is None:
+                inotify_fd = InotifyFD()
+                inotify_fd.start()
+                self._inotify_fd = inotify_fd
+                self._emitter_kwargs["inotify_fd"] = inotify_fd
+            return super().schedule(
+                event_handler,
+                path,
+                recursive=recursive,
+                event_filter=event_filter,
+                follow_symlink=follow_symlink,
+            )
 
     def on_thread_stop(self) -> None:
         super().on_thread_stop()
-        self._inotify_fd.stop()
-        self._inotify_fd.join()
+        if self._inotify_fd is not None:
+            self._inotify_fd.stop()
+            self._inotify_fd.join()

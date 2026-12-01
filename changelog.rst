@@ -3,16 +3,58 @@
 Changelog
 ---------
 
-7.1.1-dev
+7.1.2-dev
 ~~~~~~~~~
 
-2026-xx-xx • `full history <https://github.com/gorakhargosh/watchdog/compare/v7.1.0...HEAD>`__
+202x-xx-xx • `full history <https://github.com/gorakhargosh/watchdog/compare/v7.1.1...HEAD>`__
 
 **Other Changes**
 
-- [observers] Report event handler exceptions through the overridable ``FileSystemEventHandler.on_exception()`` hook (logging by default) and continue dispatching events, ensuring queued entries are marked done. (`#793 <https://github.com/gorakhargosh/watchdog/issues/793>`__)
+- [ci] Build ``musllinux_1_1_*`` pure-Python wheels (``x86_64``, ``aarch64``, ``i686``, ``ppc64le``, ``s390x``, ``armv7l``) in the distribution builder workflow. (`#1517 <https://github.com/gorakhargosh/watchdog/pull/1517>`__, thanks to @dianatofficial)
+- [fsevents] Emit ``EventsLostEvent`` (with a warning log) when macOS FSEvents reports dropped events or a required rescan (``MustScanSubDirs``, ``UserDropped``, ``KernelDropped``, or ``EventIdsWrapped``), matching ``InotifyObserver`` and ``WindowsApiObserver``. (`#124 <https://github.com/gorakhargosh/watchdog/issues/124>`__, thanks to @prateek-dagar)
+- [fsevents] Report direct child directory creation, deletion and moves out of a non-recursive watch. Events for entries deeper in the watched tree remain filtered. (`#1491 <https://github.com/gorakhargosh/watchdog/issues/1491>`__, thanks to @FFspiky)
+- [inotify] A watch whose ``event_filter`` names ``FileAttribEvent`` or ``DirAttribEvent`` delivers those events again — the two classes had no kernel-mask mapping, so an attribute change such as ``chmod`` delivered nothing while filtered on — and a filter naming ``DirModifiedEvent`` no longer misses a deleted directory (``IN_DELETE`` joined its mask). (`#1502 <https://github.com/gorakhargosh/watchdog/issues/1502>`__, thanks to @rahul05ranjan)
+- [inotify] Internal refactoring of ``InotifyEmitter`` and ``InotifyWatchGroup``: the watch tree is now a separate ``WatchTree`` class, ``InotifyFullEmitter`` overrides event-building methods instead of passing ``full_events``, and ``_select_event_type()`` moved to ``watchdog.events``. The ``full_events`` keyword argument of ``InotifyEmitter.queue_events()`` and ``build_and_queue_event()`` was removed. (`#1477 <https://github.com/gorakhargosh/watchdog/pull/1477>`__, thanks to @rhaularj)
+- [observers] Add ``drain`` and ``drain_timeout`` options to ``BaseObserver.stop()`` (with ``drain_completed`` status), record unhandled emitter exceptions on ``EventEmitter.exception``, and ensure unexpected dispatcher exits tear down active emitters cleanly. (`#876 <https://github.com/gorakhargosh/watchdog/issues/876>`__, `#857 <https://github.com/gorakhargosh/watchdog/issues/857>`__, thanks to @prateek-dagar)
+- [observers] Log a warning and keep existing watches active when ``Observer.start()`` is called on an already running observer. (`#1513 <https://github.com/gorakhargosh/watchdog/pull/1513>`__, thanks to @wissaaamm)
+- [observers] Report event handler exceptions through the overridable ``FileSystemEventHandler.on_exception()`` hook (logging by default) and continue dispatching events while ensuring queued entries are marked done. (`#793 <https://github.com/gorakhargosh/watchdog/issues/793>`__, thanks to @Aschenbath)
+- [snapshot] A symlink loop pointing back at an ancestor no longer replays the tree at every alias level: ``DirectorySnapshot.walk()`` keeps only the directories it is currently walking and never re-enters one of them, sibling symlinks are walked once per path so a snapshot never depends on ``scandir`` order, and directories on filesystems that report no inode fall back to their real path instead of all sharing one identity. (`#1507 <https://github.com/gorakhargosh/watchdog/issues/1507>`__, thanks to @rahul05ranjan)
+- [utils] Extract ``WatchTree`` and ``DirNode`` from ``watchdog.observers.inotify`` into ``watchdog.utils.watch_tree`` as a generic descriptor-indexed tree for reuse across observer backends (e.g. ``kqueue`` and future ``fanotify`` support). (`#1501 <https://github.com/gorakhargosh/watchdog/pull/1501>`__, thanks to @prateek-dagar)
+- [windows] Re-enable ``pypy-3.11`` and ``pypy-3.12`` on Windows CI and fix the underlying shutdown races (including a ``CancelIoEx`` stop deadlock). (`#974 <https://github.com/gorakhargosh/watchdog/issues/974>`__, thanks to @prateek-dagar)
 
-- xxx (`#ISSUEID <https://github.com/gorakhargosh/watchdog/issues/ISSUEID>`__, thanks to @yournick)
+7.1.1
+~~~~~
+
+2026-11-20 • `full history <https://github.com/gorakhargosh/watchdog/compare/v7.1.0...v7.1.1>`__
+
+**Other Changes**
+
+- [core] Allow pattern matching to evaluate relative paths against the watched root directory, supporting intuitive non-recursive patterns (e.g. ``*.json``, ``logs/*.log``) under ``full_match()``. (`#1430 <https://github.com/gorakhargosh/watchdog/issues/1430>`__ Thanks to @prateek-dagar)
+- [core] ``RegexMatchingEventHandler`` now accepts a single string for ``ignore_regexes``, as it already does for ``regexes``, instead of compiling each character as a separate regex. (`#1419 <https://github.com/gorakhargosh/watchdog/pull/1419>`__, thanks to @arieleven)
+- [observers] Fix race condition between ``Observer.start()`` and ``Observer.schedule()``, and release observer lock during event handler dispatch to prevent blocking concurrent ``schedule()`` and ``unschedule()`` calls. (`#1044 <https://github.com/gorakhargosh/watchdog/issues/1044>`__, thanks to @prateek-dagar)
+- [fsevents] Fix compiler warnings in the C extension. (`#1411 <https://github.com/gorakhargosh/watchdog/issues/1411>`__, thanks to @BoboTiG)
+- [inotify] A recursive watch that hits the inotify watch or instance limit (``ENOSPC``, ``EMFILE``) on a subdirectory raises ``OSError`` from ``start()`` and ``schedule()`` again, as in 6.0.0, instead of silently watching part of the tree. A subdirectory created later that cannot be watched is logged as a warning. (`#1454 <https://github.com/gorakhargosh/watchdog/issues/1454>`__, thanks to @Kernel-Hunter)
+- [inotify] Defer allocating an observer's inotify instance and reader thread until its first scheduled watch. Empty observers no longer consume inotify instances; resource-limit errors are raised by ``schedule()`` rather than construction. (`#1432 <https://github.com/gorakhargosh/watchdog/issues/1432>`__, thanks to @kushaldave002)
+- [inotify] Do not log an error when ``InotifyEmitter.queue_events()`` is invoked while the emitter is inactive. (`#1462 <https://github.com/gorakhargosh/watchdog/issues/1462>`__, thanks to @prateek-dagar)
+- [inotify] Events read before a kernel queue overflow are delivered instead of discarded, ahead of the ``EventsLostEvent``. (`#1440 <https://github.com/gorakhargosh/watchdog/issues/1440>`__, thanks to @KurathSec and @fstrasz)
+- [inotify] Properly format the duplicate-callback ``RuntimeWarning`` message. (`#1435 <https://github.com/gorakhargosh/watchdog/issues/1435>`__, thanks to @BoboTiG)
+- [inotify] Refactor watch tracking from flat string path dictionaries to a hierarchical directory tree (``DirNode``), making recursive subtree moves atomic operations with cycle detection and ancestor placeholder pruning. (`#1459 <https://github.com/gorakhargosh/watchdog/pull/1459>`__, thanks to @prateek-dagar)
+- [inotify] Report lost events: after a kernel queue overflow, each watch gets an ``EventsLostEvent`` for its directory or file, dispatched to the new ``FileSystemEventHandler.on_events_lost()`` once the watches are repaired. Pattern and regex handlers (and so tricks) receive it only through ``on_events_lost()``. (`#1440 <https://github.com/gorakhargosh/watchdog/issues/1440>`__, thanks to @fstrasz)
+- [inotify] Stop watching directories moved out of a watched tree and emit synthetic deletion/moved events for their subdirectories. (`#354 <https://github.com/gorakhargosh/watchdog/issues/354>`__, thanks to @prateek-dagar)
+- [kqueue] Queue each event once per kqueue wakeup. A move reported the parent ``DirModifiedEvent`` twice, and a write reported ``FileModifiedEvent`` twice. (`#1442 <https://github.com/gorakhargosh/watchdog/issues/1442>`__, thanks to @karolyi)
+- [kqueue] Register the kevents when the emitter is created, not on the emitter thread's first ``kqueue.control()`` call. Deletes, renames and attribute changes made in between were lost, every time on free-threaded Python. (`#1445 <https://github.com/gorakhargosh/watchdog/pull/1445>`__, thanks to @karolyi)
+- [kqueue] Stop the emitter with a ``DirDeletedEvent`` when the watched directory is removed or moved, instead of letting its thread die with ``FileNotFoundError``. The kevents read in the same batch are still reported. (`#1436 <https://github.com/gorakhargosh/watchdog/issues/1436>`__, thanks to @karolyi)
+- [windows] A ``ReadDirectoryChangesW`` or ``ReadDirectoryChangesExW`` buffer overflow is now signalled instead of being silently dropped as zero events. (`#1019 <https://github.com/gorakhargosh/watchdog/issues/1019>`__, thanks to @MohammedAlkindi)
+- [windows] Deliver events while the watched tree keeps changing: ``DirectoryChangeReader.get_events()`` now returns within its timeout instead of waiting until no buffer has arrived for a full timeout. (`#1469 <https://github.com/gorakhargosh/watchdog/issues/1469>`__, thanks to @zzoraemon043)
+- [windows] Make the ``DirectoryChangeReader`` thread a daemon so an unstopped observer does not block interpreter exit. (`#1470 <https://github.com/gorakhargosh/watchdog/issues/1470>`__, thanks to @devskad)
+- [windows] Report lost events: when the ``ReadDirectoryChangesW`` buffer of a watch overflows, the watch gets an ``EventsLostEvent``, dispatched to ``FileSystemEventHandler.on_events_lost()``, as on inotify. (`#1440 <https://github.com/gorakhargosh/watchdog/issues/1440>`__, thanks to @fstrasz)
+- [windows] ``WindowsApiObserver``, ``WindowsApiEmitter``, and ``DirectoryChangeReader`` accept a ``notify_filter`` bitmask, the ``dwNotifyFilter`` passed to ``ReadDirectoryChangesW`` and ``ReadDirectoryChangesExW``. The default is still ``WATCHDOG_FILE_NOTIFY_FLAGS``, including ``FILE_NOTIFY_CHANGE_LAST_ACCESS``. Mask that flag out (``WATCHDOG_FILE_NOTIFY_FLAGS & ~FILE_NOTIFY_CHANGE_LAST_ACCESS``) when access-time updates are not useful. (`#1447 <https://github.com/gorakhargosh/watchdog/issues/1447>`__, thanks to @gero-robert)
+- [dirsnapshot] Avoid duplicate create or delete events when a renamed file has another hard link in the watched directory. (`#1425 <https://github.com/gorakhargosh/watchdog/issues/1425>`__, thanks to @parijat1222q)
+- [dirsnapshot] Capture Linux birth times while taking a snapshot so deleted paths retain their historical identity during move detection. (`#1429 <https://github.com/gorakhargosh/watchdog/issues/1429>`__,  thanks to @FFspiky)
+- [dirsnapshot] Detect replacements at the same path when an inode is reused but the entry type or available birth time changes, instead of missing the replacement or reporting it as a modification. (`#1464 <https://github.com/gorakhargosh/watchdog/pull/1464>`__, thanks to @anticipate218)
+- [dirsnapshot] Fix false move detection on inode recycling by verifying file type, birth time, and nanosecond stat invariants. (`#992 <https://github.com/gorakhargosh/watchdog/issues/992>`__, `#303 <https://github.com/gorakhargosh/watchdog/issues/303>`__ Thanks to @prateek-dagar)
+- [watchmedo] Without ``--command``, ``shell-command`` printed every event as "<type> <object> from <src> to" with an empty destination. It now prints the destination for moved events only. (`#1448 <https://github.com/gorakhargosh/watchdog/pull/1448>`__, thanks to @Kernel-Hunter)
+- [ci] Run the test suite in FreeBSD 14 (kqueue, also on free-threaded 3.13t) and FreeBSD 15 (inotify) VMs on pull requests. (`#1445 <https://github.com/gorakhargosh/watchdog/pull/1445>`__, thanks to @karolyi)
 
 7.1.0
 ~~~~~
