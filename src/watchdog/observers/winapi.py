@@ -722,16 +722,21 @@ class DirectoryChangeReader:
             if reader_thread is None:
                 return  # never started
             self._reader_thread = None
-            if self._handle is not None:
-                # Note that we don't close the handle here but let the reader
-                # thread do that.  The _should_stop flag will tell it to exit the
-                # _run loop, cleanup and exit.  Since it might be blocked inside
-                # ReadDirectoryChangesW, we call CancelIoEx to wake it. This
-                # cancel call is done while holding self._lock so that the run
-                # thread cannot race with us and close the handle before we
-                # make this call.
-                _cancel_handle_io(self._handle)
-        reader_thread.join()
+        # Re-issue CancelIoEx until the reader exits so a stop() landing
+        # between _run()'s while-check and ReadDirectoryChangesW() cannot
+        # miss cancelling the newly issued read and deadlock join().
+        while reader_thread.is_alive():
+            with self._lock:
+                if self._handle is not None:
+                    # Note that we don't close the handle here but let the reader
+                    # thread do that.  The _should_stop flag will tell it to exit the
+                    # _run loop, cleanup and exit.  Since it might be blocked inside
+                    # ReadDirectoryChangesW, we call CancelIoEx to wake it. This
+                    # cancel call is done while holding self._lock so that the run
+                    # thread cannot race with us and close the handle before we
+                    # make this call.
+                    _cancel_handle_io(self._handle)
+            reader_thread.join(timeout=0.05)
 
     def get_events(self, timeout: Seconds) -> list[WinAPINativeEvent]:
         events: list[WinAPINativeEvent] = []

@@ -674,13 +674,12 @@ def test_move_nested_subdirectories_on_windows(
         ec.add(DirModifiedEvent)
         ec.allow_extra_events()
 
-    # Ensure system clock advances past creation mtime so Windows NTFS sets
-    # LastModificationTime >= LastChangeTime, deterministically emitting FileModifiedEvent.
-    time.sleep(0.05)
-    touch(p("dir2/dir3", "a"))
+    # Pass an explicit past timestamp so Windows NTFS ChangeTime (now) > LastModificationTime (1000)
+    # deterministically reports FileAttribEvent on both CPython and PyPy (see test_touch).
+    touch(p("dir2/dir3", "a"), (1000, 1000))
 
     with events_checker() as ec:
-        ec.add(FileModifiedEvent, "dir2/dir3/a")
+        ec.add(FileAttribEvent, "dir2/dir3/a")
 
 
 @pytest.mark.skipif(platform.is_bsd(), reason="BSD create another set of events for this test")

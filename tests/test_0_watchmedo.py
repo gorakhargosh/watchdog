@@ -105,21 +105,32 @@ def test_watchmedo_default_patterns_match_absolute_paths(tmpdir):
 def make_dummy_script(tmpdir, n=10):
     script = os.path.join(tmpdir, f"auto-test-{n}.py")
     with open(script, "w") as f:
-        f.write(f'import time\nfor i in range({n}):\n\tprint(f"+++++ {{i}}", flush=True)\n\ttime.sleep(1)\n')
+        f.write(
+            "import signal, time\n"
+            # PyPy on Windows ignores CTRL_BREAK_EVENT unless SIGBREAK has a handler.
+            "if hasattr(signal, 'SIGBREAK'):\n"
+            "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+            f"for i in range({n}):\n"
+            '    print(f"+++++ {i}", flush=True)\n'
+            "    time.sleep(1)\n"
+        )
     return script
 
 
 def test_kill_auto_restart(tmpdir, capfd):
     script = make_dummy_script(tmpdir)
     a = AutoRestartTrick([sys.executable, script])
-    a.start()
-    time.sleep(3)
-    a.stop()
-    cap = capfd.readouterr()
-    assert "+++++ 0" in cap.out
-    assert "+++++ 9" not in cap.out  # we killed the subprocess before the end
-    # in windows we seem to lose the subprocess stderr
-    # assert 'KeyboardInterrupt' in cap.err
+    try:
+        a.start()
+        time.sleep(3)
+        a.stop()
+        cap = capfd.readouterr()
+        assert "+++++ 0" in cap.out
+        assert "+++++ 9" not in cap.out  # we killed the subprocess before the end
+        # in windows we seem to lose the subprocess stderr
+        # assert 'KeyboardInterrupt' in cap.err
+    finally:
+        a.stop()
 
 
 def test_auto_restart_stop_signal_is_delivered(tmpdir, capfd):
@@ -266,13 +277,15 @@ def test_auto_restart_on_file_change(tmpdir, capfd):
     script = make_dummy_script(tmpdir, n=10)
     trick = AutoRestartTrick([sys.executable, script])
     captured = []
-    trick.start()
-    assert wait_for_marker_count(capfd, captured, "+++++ 0", 1), "initial process never started"
-    trick.on_any_event(FileModifiedEvent("foo/bar.baz"))
-    trick.on_any_event(FileModifiedEvent("foo/bar2.baz"))
-    trick.on_any_event(FileModifiedEvent("foo/bar3.baz"))
-    assert wait_for_marker_count(capfd, captured, "+++++ 0", 2), "restart never happened"
-    trick.stop()
+    try:
+        trick.start()
+        assert wait_for_marker_count(capfd, captured, "+++++ 0", 1), "initial process never started"
+        trick.on_any_event(FileModifiedEvent("foo/bar.baz"))
+        trick.on_any_event(FileModifiedEvent("foo/bar2.baz"))
+        trick.on_any_event(FileModifiedEvent("foo/bar3.baz"))
+        assert wait_for_marker_count(capfd, captured, "+++++ 0", 2), "restart never happened"
+    finally:
+        trick.stop()
     captured.append(capfd.readouterr().out)
     assert "".join(captured).splitlines(keepends=False).count("+++++ 0") >= 2
     assert trick.restart_count == 3
@@ -292,18 +305,20 @@ def test_auto_restart_on_file_change_debounce(tmpdir, capfd):
     script = make_dummy_script(tmpdir, n=10)
     trick = AutoRestartTrick([sys.executable, script], debounce_interval=0.5)
     captured = []
-    trick.start()
-    assert wait_for_marker_count(capfd, captured, "+++++ 0", 1), "initial process never started"
-    # These three events must land inside a single debounce interval, so they
-    # are dispatched without waiting on anything in between.
-    trick.on_any_event(FileModifiedEvent("foo/bar.baz"))
-    trick.on_any_event(FileModifiedEvent("foo/bar2.baz"))
-    time.sleep(0.1)
-    trick.on_any_event(FileModifiedEvent("foo/bar3.baz"))
-    assert wait_for_marker_count(capfd, captured, "+++++ 0", 2), "debounced restart never happened"
-    trick.on_any_event(FileModifiedEvent("foo/bar.baz"))
-    assert wait_for_marker_count(capfd, captured, "+++++ 0", 3), "second restart never happened"
-    trick.stop()
+    try:
+        trick.start()
+        assert wait_for_marker_count(capfd, captured, "+++++ 0", 1), "initial process never started"
+        # These three events must land inside a single debounce interval, so they
+        # are dispatched without waiting on anything in between.
+        trick.on_any_event(FileModifiedEvent("foo/bar.baz"))
+        trick.on_any_event(FileModifiedEvent("foo/bar2.baz"))
+        time.sleep(0.1)
+        trick.on_any_event(FileModifiedEvent("foo/bar3.baz"))
+        assert wait_for_marker_count(capfd, captured, "+++++ 0", 2), "debounced restart never happened"
+        trick.on_any_event(FileModifiedEvent("foo/bar.baz"))
+        assert wait_for_marker_count(capfd, captured, "+++++ 0", 3), "second restart never happened"
+    finally:
+        trick.stop()
     captured.append(capfd.readouterr().out)
     # Exactly 3 starts: the initial one, one for the debounced burst of three
     # events, and one for the single event after it. A fourth would mean the

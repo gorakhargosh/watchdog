@@ -76,10 +76,9 @@ class WindowsApiEmitter(EventEmitter):
 
         def start(self) -> None:
             """PyPy needs some time before receiving events, see #792."""
-            from time import sleep
-
             super().start()
-            sleep(0.01)
+            # Avoid time.sleep() so callers/tests patching time.sleep do not abort startup.
+            threading.Event().wait(0.01)
 
     def on_thread_stop(self) -> None:
         with self._lock:

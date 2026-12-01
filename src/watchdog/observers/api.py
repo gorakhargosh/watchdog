@@ -54,12 +54,12 @@ class EventQueue(SkipRepeatsQueue):
         ``int``
     """
 
-    def _discard_sentinel(self, sentinel: _DrainSentinel) -> bool:
-        """Delete an unconsumed drain sentinel from the queue if it is still waiting.
+    def _discard_sentinel(self, sentinel: object) -> bool:
+        """Delete an unconsumed control item from the queue if it is still waiting.
 
         Called when the dispatcher thread exits before it could pop ``sentinel``,
-        so the sentinel is not left sitting in the queue as an unfinished task.
-        Returns ``True`` if the sentinel was found and removed, ``False`` if it
+        so control items (drain or stop sentinels) are not left sitting in the queue
+        as unfinished tasks. Returns ``True`` if an item was removed, ``False`` if it
         had already been popped.
         """
         # self.mutex is queue.Queue's internal threading.Lock protecting self.queue
@@ -288,8 +288,12 @@ class EventDispatcher(BaseThread):
 
     def stop(self) -> None:
         BaseThread.stop(self)
-        with contextlib.suppress(queue.Full):
-            self.event_queue.put_nowait(EventDispatcher.stop_event)
+        # Skip enqueueing stop_event if the dispatcher already finished its
+        # finally cleanup, otherwise stop_event stays queued as an unfinished task.
+        with self._drain_lock:
+            if not self._dispatcher_exited:
+                with contextlib.suppress(queue.Full):
+                    self.event_queue.put_nowait(EventDispatcher.stop_event)
 
     @property
     def event_queue(self) -> EventQueue:
@@ -328,6 +332,9 @@ class EventDispatcher(BaseThread):
             if active is not None:
                 self.event_queue._discard_sentinel(active)  # noqa: SLF001
                 active.done_event.set()
+            # Discard any unconsumed stop_event sentinels put after _stopped_event exited the loop.
+            while self.event_queue._discard_sentinel(EventDispatcher.stop_event):  # noqa: SLF001
+                pass
             if self.should_keep_running():
                 # Unexpected dispatcher exit: tear down emitters so they don't keep
                 # running as orphaned producer threads leaking into event_queue.
