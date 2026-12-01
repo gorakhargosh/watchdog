@@ -732,6 +732,9 @@ class BaseObserver(EventDispatcher):
                     is_active = handler in self._handlers.get(watch, ())
                 if is_active:
                     event.watch_path = watch.path
-                    handler.dispatch(event)
+                    try:
+                        handler.dispatch(event)
+                    except Exception:
+                        logger.exception("Error dispatching event %r to handler %r", event, handler)
         finally:
             event_queue.task_done()

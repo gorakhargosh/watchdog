@@ -313,8 +313,24 @@ class FileSystemEventHandler:
         :type event:
             :class:`watchdog.events.FileSystemEvent`
         """
-        self.on_any_event(event)
-        getattr(self, f"on_{event.event_type}")(event)
+        try:
+            self.on_any_event(event)
+            getattr(self, f"on_{event.event_type}")(event)
+        except Exception as exc:
+            self.on_exception(event, exc)
+
+    def on_exception(self, event: FileSystemEvent, exc: Exception) -> None:
+        """Handle an exception raised while dispatching an event.
+
+        Override this method to report dispatch failures to your application.
+        By default, the exception is logged with its traceback. Ordinary
+        exceptions raised by this hook are logged by the observer; exceptions
+        such as ``KeyboardInterrupt`` and ``SystemExit`` still propagate.
+
+        :param event: The event whose dispatch failed.
+        :param exc: The exception raised by the event handler.
+        """
+        logging.getLogger(__name__).error("Error dispatching event %r to handler %r", event, self, exc_info=exc)
 
     def on_any_event(self, event: FileSystemEvent) -> None:
         """Catch-all event handler.
@@ -489,30 +505,36 @@ class PathMatchingEventHandler(FileSystemEventHandler):
         :type event:
             :class:`watchdog.events.FileSystemEvent`
         """
-        if isinstance(event, EventsLostEvent):
-            # Its path is the watch's, not a matched one: no pattern may hide a loss, and
-            # on_any_event() only gets matched paths.
-            self.on_events_lost(event)
-            return
-
-        if self.ignore_directories and event.is_directory:
-            return
-
-        base_path = getattr(event, "watch_path", None)
-
-        paths = []
-        if event.dest_path:
-            paths.append(os.fsdecode(event.dest_path))
-        if event.src_path:
-            paths.append(os.fsdecode(event.src_path))
-
-        if self.ignore_policy == IgnorePolicy.ANY:
-            if any(self.is_ignored(p, base_path=base_path) for p in paths):
+        try:
+            if isinstance(event, EventsLostEvent):
+                # Its path is the watch's, not a matched one: no pattern may hide a loss, and
+                # on_any_event() only gets matched paths.
+                self.on_events_lost(event)
                 return
-        elif all(self.is_ignored(p, base_path=base_path) for p in paths):
+
+            if self.ignore_directories and event.is_directory:
+                return
+
+            base_path = getattr(event, "watch_path", None)
+
+            paths = []
+            if event.dest_path:
+                paths.append(os.fsdecode(event.dest_path))
+            if event.src_path:
+                paths.append(os.fsdecode(event.src_path))
+
+            if self.ignore_policy == IgnorePolicy.ANY:
+                if any(self.is_ignored(p, base_path=base_path) for p in paths):
+                    return
+            elif all(self.is_ignored(p, base_path=base_path) for p in paths):
+                return
+
+            matched = any(self.is_included(p, base_path=base_path) for p in paths)
+        except Exception as exc:
+            self.on_exception(event, exc)
             return
 
-        if any(self.is_included(p, base_path=base_path) for p in paths):
+        if matched:
             super().dispatch(event)
 
 
