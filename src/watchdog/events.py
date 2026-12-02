@@ -516,6 +516,8 @@ class PathMatchingEventHandler(FileSystemEventHandler):
                 return
 
             base_path = getattr(event, "watch_path", None)
+            if base_path is not None:
+                base_path = os.fsdecode(base_path)
 
             paths = []
             if event.dest_path:
