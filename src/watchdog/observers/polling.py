@@ -41,6 +41,7 @@ from watchdog.events import (
 )
 from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIMEOUT, BaseObserver, EventEmitter
 from watchdog.utils.dirsnapshot import DirectorySnapshot, DirectorySnapshotDiff, EmptyDirectorySnapshot
+from watchdog.utils.sync import ScannedEntry, norm_path_key, resolve_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -83,8 +84,35 @@ class PollingEmitter(EventEmitter):
 
         Later snapshots are compared against this one to detect changes.
         """
+        with self._lock:
+            self._snapshot = self._take_snapshot()
 
-        self._snapshot = self._take_snapshot()
+    def _enqueue_snapshot_sync(
+        self,
+        enqueue_barrier: Callable[[list[ScannedEntry]], None],
+    ) -> bool:
+        """Copy the current in-memory snapshot and enqueue the startup barrier
+        under ``self._lock``.
+
+        Because :meth:`queue_events` holds ``self._lock`` while diffing and
+        enqueueing events, every event from snapshots up to ``self._snapshot``
+        is strictly ahead of the barrier and every subsequent poll diff is
+        strictly behind it — with zero extra disk scans and full support for
+        :class:`PollingObserverVFS`.
+        """
+        with self._lock:
+            root_norm = norm_path_key(self.watch.path)
+            entries: list[ScannedEntry] = []
+            for raw_path in self._snapshot.paths:
+                path_str = os.fsdecode(raw_path)
+                if self.watch.is_file:
+                    if resolve_path(path_str, follow_symlink=self.watch.follow_symlink) != self.watch.resolved_path:
+                        continue
+                elif norm_path_key(path_str) == root_norm:
+                    continue
+                entries.append(ScannedEntry(path_str, is_directory=self._snapshot.isdir(raw_path)))
+            enqueue_barrier(entries)
+        return True
 
     def queue_events(self, timeout: Seconds) -> None:
         """Wait ``timeout`` seconds, then queue events for any changes.
