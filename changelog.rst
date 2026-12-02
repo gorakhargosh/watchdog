@@ -23,6 +23,7 @@ Changelog
 - [utils] Extract ``WatchTree`` and ``DirNode`` from ``watchdog.observers.inotify`` into ``watchdog.utils.watch_tree`` as a generic descriptor-indexed tree for reuse across observer backends (e.g. ``kqueue`` and future ``fanotify`` support). (`#1501 <https://github.com/gorakhargosh/watchdog/pull/1501>`__, thanks to @prateek-dagar)
 - [windows] Re-enable ``pypy-3.11`` and ``pypy-3.12`` on Windows CI and fix the underlying shutdown races (including a ``CancelIoEx`` stop deadlock). (`#974 <https://github.com/gorakhargosh/watchdog/issues/974>`__, thanks to @prateek-dagar)
 - [windows] Optimize ``DirectoryChangeReader`` hot-path performance by replacing repeated buffer slicing in ``_parse_event_buffer()`` and ``_parse_extended_event_buffer()`` with offset-based ``struct.unpack_from()`` parsing, adding ``slots=True`` to ``WinAPINativeEvent``, and switching ``_buf_queue`` to ``queue.SimpleQueue``. (`#1521 <https://github.com/gorakhargosh/watchdog/pull/1521>`__, thanks to @prateek-dagar)
+- [windows] Use ``FileAttributes`` from ``ReadDirectoryChangesExW`` (Windows 10 1709+ / Server 2019+ on NTFS) to populate ``WinAPINativeEvent.is_directory``, emitting ``DirDeletedEvent`` for deleted directories and avoiding per-event ``os.path.isdir()`` syscalls, with automatic fallback to ``os.path.isdir()`` / ``FileDeletedEvent`` under legacy ``ReadDirectoryChangesW``. (`#92 <https://github.com/gorakhargosh/watchdog/issues/92>`__, `#1153 <https://github.com/gorakhargosh/watchdog/issues/1153>`__, thanks to @prateek-dagar)
 
 7.1.1
 ~~~~~
