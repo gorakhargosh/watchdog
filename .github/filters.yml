@@ -59,6 +59,7 @@ core:
   - "src/watchdog/utils/flush.py"
   - "src/watchdog/utils/patterns.py"
   - "src/watchdog/utils/platform.py"
+  - "src/watchdog/utils/sync.py"
   - "src/watchdog/utils/watch_tree.py"
   - "tox.ini"
   - "requirements-*.txt"
