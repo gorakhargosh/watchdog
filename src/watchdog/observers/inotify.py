@@ -113,6 +113,7 @@ from watchdog.observers.inotify_move_event_grouper import (
     InotifyMoveEventGrouper,
     PathedInotifyEvent,
 )
+from watchdog.utils.flush import wait_for_flush
 from watchdog.utils.watch_tree import INVALID_WATCH_DESCRIPTOR, DirNode, WatchTree
 
 if TYPE_CHECKING:
@@ -218,12 +219,16 @@ class InotifyWatchGroup(WatchCallback):
     def _callback(self) -> WatchCallback:
         return self
 
-    def read_event(self) -> GroupedInotifyEvent | None:
+    def read_event(self) -> GroupedInotifyEvent | threading.Event | None:
         """Returns a single event or a tuple of from/to events in case of a
         paired move event. If this buffer has been closed, raise the Closed
         exception.
         """
         return self._move_event_grouper.read_event()
+
+    def enqueue_flush(self, done: threading.Event) -> bool:
+        """Enqueue a FIFO flush marker after all events currently in the watch group."""
+        return self._move_event_grouper.put_flush_marker(done)
 
     def on_events_lost(self) -> None:
         """Queue the overflow behind the events read so far, once :meth:`on_queue_overflow` is done."""
@@ -556,6 +561,25 @@ class InotifyEmitter(EventEmitter):
         if inotify is not None:
             inotify.deactivate()
 
+    def flush(self) -> None:
+        """Drain currently buffered kernel inotify events into the emitter's event queue."""
+        if (
+            threading.current_thread() is self
+            or self._inotify_fd.is_internal_thread()
+            or not self.should_keep_running()
+            or not self.is_alive()
+        ):
+            return
+        with self._lock:
+            inotify = self._inotify
+        if inotify is None:
+            return
+        self._inotify_fd.flush()
+        done = threading.Event()
+        if not inotify.enqueue_flush(done):
+            return
+        wait_for_flush(done, lambda: self.is_alive() and self.should_keep_running())
+
     def queue_events(self, timeout: Seconds) -> None:
         # Snapshot the watch group before the blocking read. Holding only a
         # local reference means on_thread_stop() can null self._inotify and
@@ -567,6 +591,9 @@ class InotifyEmitter(EventEmitter):
             return
         event = inotify.read_event()
         if event is None:
+            return
+        if isinstance(event, threading.Event):
+            event.set()
             return
         with self._lock:
             if self._inotify is None:

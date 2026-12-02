@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 from watchdog.utils.delayed_queue import DelayedQueue
@@ -42,14 +43,25 @@ class InotifyMoveEventGrouper:
     delay: Seconds = 0.5
 
     def __init__(self) -> None:
-        self._queue: DelayedQueue[GroupedInotifyEvent] = DelayedQueue(self.delay)
+        self._queue: DelayedQueue[GroupedInotifyEvent | threading.Event] = DelayedQueue(self.delay)
+        self._close_lock = threading.Lock()
+        self._closed = False
 
-    def read_event(self) -> GroupedInotifyEvent | None:
+    def read_event(self) -> GroupedInotifyEvent | threading.Event | None:
         """Returns a single event or a tuple of from/to events in case of a
         paired move event. If this buffer has been closed, raise the Closed
         exception.
         """
         return self._queue.get()
+
+    def put_flush_marker(self, done: threading.Event) -> bool:
+        """Enqueue a FIFO flush marker after all currently queued events."""
+        with self._close_lock:
+            if self._closed:
+                done.set()
+                return False
+            self._queue.put(done, delay=False)
+            return True
 
     def put_event(self, event: PathedInotifyEvent) -> None:
         """Add an event to the `queue`. When adding an IN_MOVE_TO event, remove
@@ -69,7 +81,7 @@ class InotifyMoveEventGrouper:
         in delay queue already and removing it"""
         cookie = to_event.ev.cookie
 
-        def matching_from_event(event: GroupedInotifyEvent) -> bool:
+        def matching_from_event(event: GroupedInotifyEvent | threading.Event) -> bool:
             return isinstance(event, PathedInotifyEvent) and event.ev.is_moved_from and event.ev.cookie == cookie
 
         # Check if move_from is in delayqueue already
@@ -83,7 +95,7 @@ class InotifyMoveEventGrouper:
         """Finds a queued IN_MOVED_FROM event with the give cookie, but does not
         remove it."""
 
-        def matching_from_event(event: GroupedInotifyEvent) -> bool:
+        def matching_from_event(event: GroupedInotifyEvent | threading.Event) -> bool:
             return isinstance(event, PathedInotifyEvent) and event.ev.is_moved_from and event.ev.cookie == cookie
 
         return cast("PathedInotifyEvent", self._queue.find(matching_from_event))
@@ -92,7 +104,7 @@ class InotifyMoveEventGrouper:
         """Check if an IN_MOVED_FROM event for the given directory path is pending."""
         norm_path = os.path.normpath(path)
 
-        def _is_matching_moved_from(item: GroupedInotifyEvent) -> bool:
+        def _is_matching_moved_from(item: GroupedInotifyEvent | threading.Event) -> bool:
             return (
                 isinstance(item, PathedInotifyEvent)
                 and item.ev.is_moved_from
@@ -106,7 +118,9 @@ class InotifyMoveEventGrouper:
         """Check if an IN_MOVED_TO or IN_CREATE directory event for the given path is pending."""
         norm_path = os.path.normpath(path)
 
-        def _is_matching(item: GroupedInotifyEvent) -> bool:
+        def _is_matching(item: GroupedInotifyEvent | threading.Event) -> bool:
+            if isinstance(item, threading.Event):
+                return False
             if isinstance(item, PathedInotifyEvent):
                 return (
                     item.ev.is_directory
@@ -122,7 +136,9 @@ class InotifyMoveEventGrouper:
         if not wds:
             return
 
-        def _is_matching(item: GroupedInotifyEvent) -> bool:
+        def _is_matching(item: GroupedInotifyEvent | threading.Event) -> bool:
+            if isinstance(item, threading.Event):
+                return False
             if isinstance(item, PathedInotifyEvent):
                 return item.ev.wd in wds
             # For paired move events (item[0] is from_event, item[1] is to_event),
@@ -136,4 +152,12 @@ class InotifyMoveEventGrouper:
 
     def close(self) -> None:
         """closes the queue"""
-        self._queue.close()
+        markers: list[threading.Event] = []
+        with self._close_lock:
+            self._closed = True
+            self._queue.close()
+            while (marker := self._queue.remove(lambda item: isinstance(item, threading.Event))) is not None:
+                assert isinstance(marker, threading.Event)
+                markers.append(marker)
+        for marker in markers:
+            marker.set()
