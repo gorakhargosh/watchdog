@@ -655,14 +655,21 @@ def test_move_nested_subdirectories_on_windows(
 ) -> None:
     mkdir(p("dir1/dir2/dir3"), parents=True)
     mkfile(p("dir1/dir2/dir3", "a"))
-    start_watching(path=p(""))
+    emitter = start_watching(path=p(""))
     # Ensure system clock advances past creation mtime so Windows NTFS sets
     # LastChangeTime > LastModificationTime, deterministically emitting DirAttribEvent.
     time.sleep(0.05)
     mv(p("dir1/dir2"), p("dir2"))
 
+    # ReadDirectoryChangesExW (Windows 10 1709+ / Server 2019+ on NTFS) provides
+    # FileAttributes for deleted entries, emitting DirDeletedEvent; legacy
+    # ReadDirectoryChangesW falls back to FileDeletedEvent. Inspect the reader's
+    # runtime mode explicitly rather than static API availability in case the volume fell back.
+    assert emitter._reader is not None  # noqa: SLF001
+    use_extended = emitter._reader._extended  # noqa: SLF001
+
     with events_checker() as ec:
-        ec.add(FileDeletedEvent, "dir1/dir2")
+        ec.add(DirDeletedEvent if use_extended else FileDeletedEvent, "dir1/dir2")
         ec.add(DirCreatedEvent, "dir2")
         ec.add(DirCreatedEvent, "dir2/dir3")
         ec.add(FileCreatedEvent, "dir2/dir3/a")

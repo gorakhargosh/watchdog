@@ -28,10 +28,23 @@ from watchdog.observers.winapi import WATCHDOG_FILE_NOTIFY_FLAGS, DirectoryChang
 if TYPE_CHECKING:
     from watchdog.events import FileSystemEvent
     from watchdog.observers.api import EventQueue, ObservedWatch
+    from watchdog.observers.winapi import WinAPINativeEvent
     from watchdog.utils import Seconds
 
 
 logger = logging.getLogger(__name__)
+
+
+def _is_directory(winapi_event: WinAPINativeEvent, path: str) -> bool:
+    """Return whether ``winapi_event`` refers to a directory.
+
+    Prefer ``FileAttributes`` from ``ReadDirectoryChangesExW`` to avoid
+    racy per-event ``os.path.isdir()`` syscalls; fall back to ``os.path.isdir()``
+    when ``ReadDirectoryChangesW`` is used or attributes are unavailable.
+    """
+    if winapi_event.is_directory is not None:
+        return winapi_event.is_directory
+    return os.path.isdir(path)
 
 
 class WindowsApiEmitter(EventEmitter):
@@ -102,7 +115,7 @@ class WindowsApiEmitter(EventEmitter):
                 dest_path = src_path
                 src_path = self._last_renamed_src_path
                 self._last_renamed_src_path = ""
-                if os.path.isdir(dest_path):
+                if _is_directory(winapi_event, dest_path):
                     self.queue_event(DirMovedEvent(src_path, dest_path))
                     if self.watch.is_recursive:
                         for sub_moved_event in generate_sub_moved_events(src_path, dest_path):
@@ -110,20 +123,33 @@ class WindowsApiEmitter(EventEmitter):
                 else:
                     self.queue_event(FileMovedEvent(src_path, dest_path))
             elif winapi_event.is_attrib:
-                cls = _select_event_type(DirAttribEvent, FileAttribEvent, is_directory=os.path.isdir(src_path))
+                cls = _select_event_type(
+                    DirAttribEvent, FileAttribEvent, is_directory=_is_directory(winapi_event, src_path)
+                )
                 self.queue_event(cls(src_path))
             elif winapi_event.is_modified:
-                cls = _select_event_type(DirModifiedEvent, FileModifiedEvent, is_directory=os.path.isdir(src_path))
+                cls = _select_event_type(
+                    DirModifiedEvent, FileModifiedEvent, is_directory=_is_directory(winapi_event, src_path)
+                )
                 self.queue_event(cls(src_path))
             elif winapi_event.is_added:
-                isdir = os.path.isdir(src_path)
+                isdir = _is_directory(winapi_event, src_path)
                 cls = _select_event_type(DirCreatedEvent, FileCreatedEvent, is_directory=isdir)
                 self.queue_event(cls(src_path))
                 if isdir and self.watch.is_recursive:
                     for sub_created_event in generate_sub_created_events(src_path):
                         self.queue_event(sub_created_event)
             elif winapi_event.is_removed:
-                self.queue_event(FileDeletedEvent(src_path))
+                # ReadDirectoryChangesExW (Windows 10 1709+ / Server 2019+ on NTFS)
+                # includes FileAttributes even for deleted paths, allowing deleted
+                # directories to emit DirDeletedEvent (#92, #1153). On older Windows
+                # versions or non-NTFS/network volumes that fall back to legacy
+                # ReadDirectoryChangesW (is_directory is None), FileDeletedEvent is
+                # still emitted because os.path.isdir() cannot inspect a deleted path.
+                cls = _select_event_type(
+                    DirDeletedEvent, FileDeletedEvent, is_directory=bool(winapi_event.is_directory)
+                )
+                self.queue_event(cls(src_path))
             elif winapi_event.is_removed_self:
                 self.queue_event(DirDeletedEvent(self.watch.path))
                 should_stop = True
@@ -146,6 +172,14 @@ class WindowsApiEmitter(EventEmitter):
 class WindowsApiObserver(BaseObserver):
     """Observer thread that schedules watching directories and dispatches
     calls to event handlers.
+
+    .. note::
+        Accurate directory classification for deleted paths (``DirDeletedEvent``)
+        and syscall-free directory detection rely on ``ReadDirectoryChangesExW``
+        (Windows 10 version 1709+ / Windows Server 2019+ on NTFS). On older
+        Windows versions or non-NTFS/network volumes, Watchdog automatically
+        falls back to ``ReadDirectoryChangesW``, where ``os.path.isdir()`` is
+        used for existing paths and deleted entries emit ``FileDeletedEvent``.
 
     :param timeout:
         Timeout for the observer to wait on events.

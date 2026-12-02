@@ -48,6 +48,9 @@ FILE_SHARE_WRITE = 0x02
 FILE_SHARE_DELETE = 0x04
 OPEN_EXISTING = 3
 
+# File attribute constants (used with FILE_NOTIFY_EXTENDED_INFORMATION.FileAttributes).
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+
 VOLUME_NAME_NT = 0x02
 
 # File action constants.
@@ -371,21 +374,25 @@ def _parse_event_buffer(read_buffer: bytes) -> list[tuple[int, str]]:
     return results
 
 
-def _parse_extended_event_buffer(read_buffer: bytes) -> list[tuple[int, str, bool]]:
+def _parse_extended_event_buffer(read_buffer: bytes) -> list[WinAPINativeEvent]:
     """Parse a buffer of ``FILE_NOTIFY_EXTENDED_INFORMATION`` structures.
+
+    Returns :class:`WinAPINativeEvent` instances directly so additional extended
+    fields can be added without breaking positional tuple unpacking.
+
+    ``FileAttributes`` is populated by ``ReadDirectoryChangesExW`` (Windows 10
+    version 1709+ / Windows Server 2019+ on NTFS). When ``FileAttributes`` is
+    ``0``, ``is_directory`` is left as ``None`` so callers fall back to
+    ``os.path.isdir()``.
 
     :param read_buffer:
         The raw byte buffer returned by ``ReadDirectoryChangesExW``.
     :returns:
-        A list of ``(action, filename, is_attrib)`` tuples, where ``is_attrib``
-        is ``True`` when the record indicates a metadata/attribute modification
-        (i.e. ``FILE_ACTION_MODIFIED`` where ``LastChangeTime`` is greater than
-        ``LastModificationTime``), distinguishing metadata modifications from
-        content writes.
+        A list of :class:`WinAPINativeEvent` instances.
     """
     n_bytes = len(read_buffer)
     offset = 0
-    results: list[tuple[int, str, bool]] = []
+    results: list[WinAPINativeEvent] = []
     while offset < n_bytes:
         (
             num_to_skip,
@@ -396,7 +403,7 @@ def _parse_extended_event_buffer(read_buffer: bytes) -> list[tuple[int, str, boo
             _last_access_time,
             _allocated_length,
             _file_size,
-            _file_attributes,
+            file_attributes,
             _reparse_point_tag,
             _file_id,
             _parent_file_id,
@@ -405,7 +412,12 @@ def _parse_extended_event_buffer(read_buffer: bytes) -> list[tuple[int, str, boo
         name_start = offset + _FNEI_HEADER.size
         filename = read_buffer[name_start : name_start + filename_length].decode("utf-16-le")
         is_attrib = action == FILE_ACTION_MODIFIED and last_change_time > last_modification_time
-        results.append((action, filename, is_attrib))
+        # ReadDirectoryChangesExW (Windows 10 1709+ / Server 2019+ on NTFS) sets
+        # at least one attribute bit for real files/directories. A zero FileAttributes
+        # value indicates unavailable metadata (e.g. synthetic records or drivers that
+        # leave attributes unset), so keep is_directory=None to trigger os.path.isdir() fallback.
+        is_directory = bool(file_attributes & FILE_ATTRIBUTE_DIRECTORY) if file_attributes else None
+        results.append(WinAPINativeEvent(action, filename, is_attrib=is_attrib, is_directory=is_directory))
         if num_to_skip <= 0:
             break
         offset += num_to_skip
@@ -541,11 +553,16 @@ class WinAPINativeEvent:
     :param src_path: The relative source path of the affected file or directory.
     :param is_attrib: Indicates whether the event is an attribute/metadata change
                       rather than a content modification.
+    :param is_directory: Whether the affected path is a directory, populated from
+                         ``FILE_NOTIFY_EXTENDED_INFORMATION.FileAttributes`` when
+                         available (Windows 10 1709+ / Server 2019+ on NTFS),
+                         or ``None`` when unknown.
     """
 
     action: int
     src_path: str
     is_attrib: bool = False
+    is_directory: bool | None = None
 
     @property
     def is_added(self) -> bool:
@@ -779,9 +796,8 @@ class DirectoryChangeReader:
             if not buf:
                 continue
             if is_extended:
-                for action, src_path, is_attrib in _parse_extended_event_buffer(buf):
-                    events.append(WinAPINativeEvent(action, src_path, is_attrib=is_attrib))
+                events.extend(_parse_extended_event_buffer(buf))
             else:
                 for action, src_path in _parse_event_buffer(buf):
-                    events.append(WinAPINativeEvent(action, src_path, is_attrib=False))
+                    events.append(WinAPINativeEvent(action, src_path, is_attrib=False, is_directory=None))
         return _drop_case_only_rename_deletions(events)
