@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import queue
+import struct
 import threading
 import time
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID, LPWSTR
@@ -338,6 +339,13 @@ BUFFER_SIZE = 64000
 PATH_BUFFER_SIZE = 2048
 
 
+# Precompiled little-endian header layouts matching FileNotifyInformation (12 bytes)
+# and FileNotifyExtendedInformation (84 bytes) for offset-based O(N) buffer parsing
+# without repeated suffix slicing.
+_FNI_HEADER = struct.Struct("<III")
+_FNEI_HEADER = struct.Struct("<IIqqqqqqIIqqI")
+
+
 def _parse_event_buffer(read_buffer: bytes) -> list[tuple[int, str]]:
     """Parse a buffer of ``FILE_NOTIFY_INFORMATION`` structures.
 
@@ -347,20 +355,19 @@ def _parse_event_buffer(read_buffer: bytes) -> list[tuple[int, str]]:
         A list of ``(action, filename)`` tuples.
     """
     n_bytes = len(read_buffer)
-    results = []
-    while n_bytes > 0:
-        fni = ctypes.cast(read_buffer, LPFNI)[0]  # type: ignore[arg-type]
-        ptr = ctypes.addressof(fni) + FileNotifyInformation.FileName.offset
-        filename = ctypes.string_at(ptr, fni.FileNameLength)
+    offset = 0
+    results: list[tuple[int, str]] = []
+    while offset < n_bytes:
+        num_to_skip, action, filename_length = _FNI_HEADER.unpack_from(read_buffer, offset)
+        name_start = offset + _FNI_HEADER.size
         # ReadDirectoryChangesW writes UTF-16LE without a byte-order mark, so the
         # "utf-16" codec would eat a leading U+FEFF and let a leading U+FFFE flip
         # the byte order of the rest of the name.
-        results.append((fni.Action, filename.decode("utf-16-le")))
-        num_to_skip = fni.NextEntryOffset
+        filename = read_buffer[name_start : name_start + filename_length].decode("utf-16-le")
+        results.append((action, filename))
         if num_to_skip <= 0:
             break
-        read_buffer = read_buffer[num_to_skip:]
-        n_bytes -= num_to_skip  # num_to_skip is long. n_bytes should be long too.
+        offset += num_to_skip
     return results
 
 
@@ -377,18 +384,31 @@ def _parse_extended_event_buffer(read_buffer: bytes) -> list[tuple[int, str, boo
         content writes.
     """
     n_bytes = len(read_buffer)
-    results = []
-    while n_bytes > 0:
-        fnei = ctypes.cast(read_buffer, LPFNEI)[0]  # type: ignore[arg-type]
-        ptr = ctypes.addressof(fnei) + FileNotifyExtendedInformation.FileName.offset
-        filename = ctypes.string_at(ptr, fnei.FileNameLength)
-        is_attrib = fnei.Action == FILE_ACTION_MODIFIED and fnei.LastChangeTime > fnei.LastModificationTime
-        results.append((fnei.Action, filename.decode("utf-16-le"), is_attrib))
-        num_to_skip = fnei.NextEntryOffset
+    offset = 0
+    results: list[tuple[int, str, bool]] = []
+    while offset < n_bytes:
+        (
+            num_to_skip,
+            action,
+            _creation_time,
+            last_modification_time,
+            last_change_time,
+            _last_access_time,
+            _allocated_length,
+            _file_size,
+            _file_attributes,
+            _reparse_point_tag,
+            _file_id,
+            _parent_file_id,
+            filename_length,
+        ) = _FNEI_HEADER.unpack_from(read_buffer, offset)
+        name_start = offset + _FNEI_HEADER.size
+        filename = read_buffer[name_start : name_start + filename_length].decode("utf-16-le")
+        is_attrib = action == FILE_ACTION_MODIFIED and last_change_time > last_modification_time
+        results.append((action, filename, is_attrib))
         if num_to_skip <= 0:
             break
-        read_buffer = read_buffer[num_to_skip:]
-        n_bytes -= num_to_skip
+        offset += num_to_skip
     return results
 
 
@@ -513,7 +533,7 @@ def _close_directory_handle(handle: HANDLE) -> None:
         CloseHandle(handle)
 
 
-@dataclass(unsafe_hash=True)
+@dataclass(slots=True, unsafe_hash=True)
 class WinAPINativeEvent:
     """Represents a native event emitted by the Windows directory change API.
 
@@ -602,7 +622,9 @@ class DirectoryChangeReader:
         self._reader_thread: threading.Thread | None = None
         self._handle: HANDLE | None = None
         self._should_stop = False
-        self._buf_queue: queue.Queue = queue.Queue()
+        # SimpleQueue avoids unnecessary task tracking and condition-variable overhead
+        # for this unbounded producer-consumer queue.
+        self._buf_queue: queue.SimpleQueue[tuple[bytes, bool]] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._extended = ReadDirectoryChangesExW is not None
 

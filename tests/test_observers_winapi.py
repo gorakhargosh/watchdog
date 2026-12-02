@@ -7,7 +7,7 @@ import stat
 import struct
 import threading
 from ctypes.wintypes import DWORD
-from queue import Empty, Queue
+from queue import Empty, Queue, SimpleQueue
 from time import monotonic, sleep
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -712,3 +712,76 @@ def test_directory_change_reader_is_a_daemon_thread():
         assert reader._reader_thread.daemon  # noqa: SLF001
     finally:
         reader.stop()
+
+
+def _pack_notify_record(action: int, filename: str, *, extended: bool, has_next: bool, attrib: bool = False) -> bytes:
+    """Pack one 4-byte-aligned standard or extended notification record."""
+    name_bytes = filename.encode("utf-16-le")
+    header_struct = winapi._FNEI_HEADER if extended else winapi._FNI_HEADER  # noqa: SLF001
+    unpadded = header_struct.size + len(name_bytes)
+    # ReadDirectoryChangesW aligns every entry to a 4-byte DWORD boundary.
+    padded = (unpadded + 3) & ~3
+    next_offset = padded if has_next else 0
+    if extended:
+        header = header_struct.pack(
+            next_offset, action, 0, 100, 200 if attrib else 100, 0, 0, 0, 0, 0, 0, 0, len(name_bytes)
+        )
+    else:
+        header = header_struct.pack(next_offset, action, len(name_bytes))
+    return header + name_bytes + (b"\x00" * (padded - unpadded))
+
+
+def test_parse_buffers() -> None:
+    """Verify offset-based multi-record parsing, layout parity, and truncated-header bounds."""
+    assert winapi._FNI_HEADER.size == winapi.FileNotifyInformation.FileName.offset  # noqa: SLF001
+    assert winapi._FNEI_HEADER.size == winapi.FileNotifyExtendedInformation.FileName.offset  # noqa: SLF001
+    assert _parse_event_buffer(b"") == []
+    assert _parse_extended_event_buffer(b"") == []
+
+    standard_buf = _pack_notify_record(
+        FILE_ACTION_CREATED, "a.txt", extended=False, has_next=True
+    ) + _pack_notify_record(FILE_ACTION_MODIFIED, "\ufeffbom.txt", extended=False, has_next=False)
+    assert _parse_event_buffer(standard_buf) == [
+        (FILE_ACTION_CREATED, "a.txt"),
+        (FILE_ACTION_MODIFIED, "\ufeffbom.txt"),
+    ]
+
+    extended_buf = _pack_notify_record(
+        FILE_ACTION_MODIFIED, "meta.txt", extended=True, has_next=True, attrib=True
+    ) + _pack_notify_record(FILE_ACTION_MODIFIED, "data.txt", extended=True, has_next=False, attrib=False)
+    assert _parse_extended_event_buffer(extended_buf) == [
+        (FILE_ACTION_MODIFIED, "meta.txt", True),
+        (FILE_ACTION_MODIFIED, "data.txt", False),
+    ]
+
+    # Truncated headers must fail predictably with struct.error.
+    with pytest.raises(struct.error):
+        _parse_event_buffer(b"\x00\x00\x00\x00")
+    with pytest.raises(struct.error):
+        _parse_extended_event_buffer(b"\x00\x00\x00\x00")
+
+
+def test_event_slots() -> None:
+    """Verify ``WinAPINativeEvent`` uses ``__slots__`` while preserving value hashing."""
+    event = WinAPINativeEvent(FILE_ACTION_CREATED, "example.txt")
+    assert hasattr(WinAPINativeEvent, "__slots__")
+    assert not hasattr(event, "__dict__")
+    assert hash(event) == hash(WinAPINativeEvent(FILE_ACTION_CREATED, "example.txt"))
+    with pytest.raises(AttributeError):
+        event.extra_attr = True  # type: ignore[attr-defined]
+
+
+def test_reader_queue() -> None:
+    """Verify ``DirectoryChangeReader._buf_queue`` uses ``SimpleQueue`` and drains batches."""
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+    assert isinstance(reader._buf_queue, SimpleQueue)  # noqa: SLF001
+    assert reader.get_events(0) == []
+
+    reader._buf_queue.put((_pack_notify_record(FILE_ACTION_CREATED, "one.txt", extended=False, has_next=False), False))  # noqa: SLF001
+    reader._buf_queue.put(  # noqa: SLF001
+        (_pack_notify_record(FILE_ACTION_MODIFIED, "two.txt", extended=True, has_next=False, attrib=True), True)
+    )
+    assert reader.get_events(0) == [
+        WinAPINativeEvent(FILE_ACTION_CREATED, "one.txt", is_attrib=False),
+        WinAPINativeEvent(FILE_ACTION_MODIFIED, "two.txt", is_attrib=True),
+    ]
