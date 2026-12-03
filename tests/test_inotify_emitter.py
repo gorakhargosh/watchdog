@@ -847,6 +847,42 @@ def test_observer_emits_dir_modified_on_delete_with_dir_modified_filter(tmp_path
         assert not observer.is_alive()
 
 
+@pytest.mark.parametrize("event_type", [FileDeletedEvent, DirDeletedEvent])
+def test_deletion_filter_reports_moves_out_of_watch(
+    tmp_path: Path, event_type: type[FileDeletedEvent | DirDeletedEvent]
+) -> None:
+    events: Queue[FileSystemEvent] = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event: FileSystemEvent) -> None:
+            events.put(event)
+
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    original = watched / "original"
+    renamed = watched / "renamed"
+    if event_type is DirDeletedEvent:
+        original.mkdir()
+    else:
+        original.touch()
+
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), watched, recursive=False, event_filter=[event_type])
+        observer.start()
+
+        original.rename(renamed)
+        renamed.rename(tmp_path / "outside")
+
+        # The rename inside the watch must not be reported as a deletion.
+        assert events.get(timeout=5) == event_type(str(renamed))
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        assert not observer.is_alive()
+
+
 def test_move_watches_replace_dest(p: P) -> None:
     mkdir(p("watched"))
     mkdir(p("watched", "dir_a"))
