@@ -77,6 +77,8 @@ WAIT_TIMEOUT = 0x00000102
 
 # Error codes
 ERROR_INVALID_FUNCTION = 1
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
 ERROR_NOT_SUPPORTED = 50
 ERROR_OPERATION_ABORTED = 995
 ERROR_ELEMENT_NOT_FOUND = 1168
@@ -111,6 +113,18 @@ def _errcheck_dword(value: Any | None, func: Any, args: Any) -> Any:
     if value == 0xFFFFFFFF:
         raise ctypes.WinError()  # type: ignore[attr-defined]
     return args
+
+
+def _errcheck_final_path_length(value: Any | None, func: Any, args: Any) -> Any:
+    """Validate ``GetFinalPathNameByHandleW`` return value and return the TCHAR length.
+
+    ``GetFinalPathNameByHandleW`` returns ``0`` on failure (unlike
+    ``WaitForSingleObjectEx``, which returns ``0xFFFFFFFF``) and returns the
+    written or required buffer length on success.
+    """
+    if not value:
+        raise ctypes.WinError()  # type: ignore[attr-defined]
+    return int(value)
 
 
 kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
@@ -236,7 +250,7 @@ PostQueuedCompletionStatus.argtypes = (
 
 GetFinalPathNameByHandleW = kernel32.GetFinalPathNameByHandleW
 GetFinalPathNameByHandleW.restype = DWORD
-GetFinalPathNameByHandleW.errcheck = _errcheck_dword
+GetFinalPathNameByHandleW.errcheck = _errcheck_final_path_length
 GetFinalPathNameByHandleW.argtypes = (
     HANDLE,  # hFile
     LPWSTR,  # lpszFilePath
@@ -424,13 +438,53 @@ def _parse_extended_event_buffer(read_buffer: bytes) -> list[WinAPINativeEvent]:
     return results
 
 
+def _get_final_path_name(handle: HANDLE) -> str:
+    """Return the NT device path for ``handle`` via ``GetFinalPathNameByHandleW``.
+
+    Uses ``VOLUME_NAME_NT`` so both the initial baseline and later error-path
+    checks stay in the same canonical namespace regardless of relative paths,
+    drive-letter mappings, or casing.
+
+    :param handle:
+        An open Win32 directory handle.
+    :returns:
+        The NT device path string (e.g. ``\\Device\\HarddiskVolume3\\...``).
+    """
+    buf_size = PATH_BUFFER_SIZE
+    while True:
+        buff = ctypes.create_unicode_buffer(buf_size)
+        length = GetFinalPathNameByHandleW(handle, buff, buf_size, VOLUME_NAME_NT)
+        if length < buf_size:
+            return buff.value
+        # Buffer was too small (or path grew between calls); retry with exact size + NUL.
+        buf_size = length + 1
+
+
 def _is_observed_path_deleted(handle: HANDLE, path: str) -> bool:
+    """Return ``True`` if the directory referred to by ``handle`` was deleted or moved.
+
+    ``path`` must be the initial NT device path returned by
+    :func:`_get_final_path_name` when ``handle`` was opened (``VOLUME_NAME_NT``).
+    Comparing two ``VOLUME_NAME_NT`` paths avoids the Win32-vs-NT namespace mismatch
+    (#1154) and detects hard deletions, renames, Recycle Bin moves, and atomic
+    directory replacements without sleeping or polling.
+
+    OS errors other than ``ERROR_FILE_NOT_FOUND`` / ``ERROR_PATH_NOT_FOUND`` (for
+    example SMB/network disconnects) return ``False`` so the caller re-raises the
+    underlying error instead of emitting a false ``DirDeletedEvent``.
+    """
     # Comparison of observed path and actual path, returned by
     # GetFinalPathNameByHandleW. If directory moved to the trash bin, or
     # deleted, actual path will not be equal to observed path.
-    buff = ctypes.create_unicode_buffer(PATH_BUFFER_SIZE)
-    GetFinalPathNameByHandleW(handle, buff, PATH_BUFFER_SIZE, VOLUME_NAME_NT)
-    return buff.value != path
+    try:
+        actual_path = _get_final_path_name(handle)
+    except OSError as e:
+        # Only treat explicit missing-path errors as deletion; network/SMB errors
+        # (e.g. ERROR_NETNAME_DELETED) must return False so the real OSError propagates.
+        return getattr(e, "winerror", None) in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND)
+    # Any path inequality (including moves to $Recycle.Bin, renames, or atomic
+    # directory replacements) means the handle no longer points at the watched path.
+    return actual_path != path
 
 
 def _generate_observed_path_deleted_event(*, extended: bool = False) -> bytes:
@@ -638,6 +692,7 @@ class DirectoryChangeReader:
         self._notify_filter = _require_notify_filter(notify_filter)
         self._reader_thread: threading.Thread | None = None
         self._handle: HANDLE | None = None
+        self._observed_nt_path: str | None = None
         self._should_stop = False
         # SimpleQueue avoids unnecessary task tracking and condition-variable overhead
         # for this unbounded producer-consumer queue.
@@ -706,9 +761,16 @@ class DirectoryChangeReader:
                 else event_buffer.raw[: nbytes.value]
             )
         except OSError as e:
-            if e.winerror == ERROR_OPERATION_ABORTED:  # type: ignore[attr-defined]
+            winerror = getattr(e, "winerror", None)
+            if winerror == ERROR_OPERATION_ABORTED:
+                # Normal I/O cancellation triggered by stop() via CancelIoEx.
                 return
-            if _is_observed_path_deleted(handle, self._path):
+            if winerror == 0 and self._should_stop:
+                # CancelIoEx during stop() can cause ReadDirectoryChangesW to fail
+                # with GetLastError() == 0; only suppress it while stopping.
+                return
+            observed_path = self._observed_nt_path
+            if observed_path is not None and _is_observed_path_deleted(handle, observed_path):
                 # Handle the case when the root path is deleted
                 with self._lock:
                     # Additional calls to ReadDirectoryChangesW() will fail so stop.
@@ -723,6 +785,14 @@ class DirectoryChangeReader:
         with self._lock:
             assert self._handle is None
             handle = self._handle = _get_directory_handle(self._path)
+        try:
+            # Capture the initial NT device path in the same VOLUME_NAME_NT namespace
+            # used by _is_observed_path_deleted() so later comparisons match (#1154).
+            self._observed_nt_path = _get_final_path_name(handle)
+        except OSError:
+            # If the underlying filesystem driver does not support GetFinalPathNameByHandleW,
+            # leave _observed_nt_path unset so read errors propagate rather than faking deletion.
+            self._observed_nt_path = None
         # To improve performance and reduce the window in which events can be
         # missed, we re-use these for each call to _run_inner().
         event_buffer = ctypes.create_string_buffer(BUFFER_SIZE)

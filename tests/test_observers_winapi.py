@@ -60,6 +60,9 @@ from watchdog.observers.winapi import (
     WinAPINativeEvent,
     _drop_case_only_rename_deletions,
     _generate_observed_path_deleted_event,
+    _get_directory_handle,
+    _get_final_path_name,
+    _is_observed_path_deleted,
     _parse_event_buffer,
     _parse_extended_event_buffer,
 )
@@ -872,3 +875,97 @@ def test_emitter_isdir_attrs() -> None:
         DirCreatedEvent(existing_dir),
         FileDeletedEvent(os.path.join(watched, "unknown_gone")),
     ]
+
+
+def test_path_deleted_live() -> None:
+    """Verify ``_is_observed_path_deleted`` on existing, deleted, renamed, and replaced dirs (#1154)."""
+    base = mkdtemp()
+    watched = os.path.join(base, "watched")
+    os.mkdir(watched)
+    handle = _get_directory_handle(watched)
+    try:
+        initial_nt = _get_final_path_name(handle)
+        assert not _is_observed_path_deleted(handle, initial_nt)
+        os.rmdir(watched)
+        assert _is_observed_path_deleted(handle, initial_nt)
+    finally:
+        winapi._close_directory_handle(handle)  # noqa: SLF001
+
+    # Atomic replace: moving watched away and creating a fresh dir at the same path
+    # still marks the old handle as deleted/moved rather than silently watching the moved dir.
+    replaced = os.path.join(base, "replaced")
+    backup = os.path.join(base, "replaced_bak")
+    os.mkdir(replaced)
+    handle2 = _get_directory_handle(replaced)
+    try:
+        initial_nt2 = _get_final_path_name(handle2)
+        os.rename(replaced, backup)
+        os.mkdir(replaced)
+        assert _is_observed_path_deleted(handle2, initial_nt2)
+    finally:
+        winapi._close_directory_handle(handle2)  # noqa: SLF001
+
+
+def test_path_deleted_errors() -> None:
+    """Verify ``_is_observed_path_deleted`` error handling and long-path buffer retry."""
+    with patch("watchdog.observers.winapi._get_final_path_name", side_effect=ctypes.WinError(2)):
+        assert _is_observed_path_deleted(ctypes.c_void_p(), r"\Device\HarddiskVolume1\dir")
+    # ERROR_NETNAME_DELETED (64) is a network/SMB disconnect, not a confirmed deletion.
+    with patch("watchdog.observers.winapi._get_final_path_name", side_effect=ctypes.WinError(64)):
+        assert not _is_observed_path_deleted(ctypes.c_void_p(), r"\Device\HarddiskVolume1\dir")
+
+    # Verify _get_final_path_name() retries with a larger buffer when the path exceeds PATH_BUFFER_SIZE.
+    long_path = r"\Device\HarddiskVolume1" + (r"\segment" * 300)
+    calls: list[int] = []
+
+    def fake_final_path(handle: object, buff: ctypes.Array[ctypes.c_wchar], buf_size: int, flags: int) -> int:
+        calls.append(buf_size)
+        if buf_size <= len(long_path):
+            return len(long_path) + 1
+        buff.value = long_path
+        return len(long_path)
+
+    with patch("watchdog.observers.winapi.GetFinalPathNameByHandleW", side_effect=fake_final_path):
+        assert _get_final_path_name(ctypes.c_void_p()) == long_path
+    assert len(calls) == 2
+    assert calls[1] > calls[0]
+
+
+def test_run_inner_errors() -> None:
+    """Verify ``_run_inner`` stop-race handling, real-error propagation, and root deletion."""
+    watched = os.path.join(mkdtemp(), "watched")
+    os.mkdir(watched)
+    reader = DirectoryChangeReader(watched, recursive=True)
+    reader._extended = False  # noqa: SLF001
+    event_buffer = ctypes.create_string_buffer(1024)
+    nbytes = DWORD()
+
+    # WinError(0) is only suppressed when stop() has been requested.
+    with (
+        patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(0)),
+        pytest.raises(OSError, match="WinError 0"),
+    ):
+        reader._run_inner(ctypes.c_void_p(), event_buffer, nbytes)  # noqa: SLF001
+
+    reader._should_stop = True  # noqa: SLF001
+    with patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(0)):
+        reader._run_inner(ctypes.c_void_p(), event_buffer, nbytes)  # noqa: SLF001
+    reader._should_stop = False  # noqa: SLF001
+
+    handle = _get_directory_handle(watched)
+    try:
+        reader._observed_nt_path = _get_final_path_name(handle)  # noqa: SLF001
+        with (
+            patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(5)),
+            pytest.raises(OSError, match="WinError 5"),
+        ):
+            reader._run_inner(handle, event_buffer, nbytes)  # noqa: SLF001
+
+        # Deleting the root directory causes _run_inner() to stop and emit FILE_ACTION_DELETED_SELF.
+        os.rmdir(watched)
+        with patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(5)):
+            reader._run_inner(handle, event_buffer, nbytes)  # noqa: SLF001
+        assert reader._should_stop  # noqa: SLF001
+        assert reader.get_events(0) == [WinAPINativeEvent(FILE_ACTION_DELETED_SELF, ".")]
+    finally:
+        winapi._close_directory_handle(handle)  # noqa: SLF001
