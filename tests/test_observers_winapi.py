@@ -37,7 +37,7 @@ if not platform.is_windows():
     pytest.skip("Windows only.", allow_module_level=True)
 
 if TYPE_CHECKING:
-    from typing import Self
+    from typing import Any, Self
 
 from watchdog.observers import winapi
 from watchdog.observers.read_directory_changes import WindowsApiEmitter, WindowsApiObserver
@@ -969,3 +969,258 @@ def test_run_inner_errors() -> None:
         assert reader.get_events(0) == [WinAPINativeEvent(FILE_ACTION_DELETED_SELF, ".")]
     finally:
         winapi._close_directory_handle(handle)  # noqa: SLF001
+
+
+class _FakeWinEvents:
+    """In-memory Win32 manual-reset event handles backed by a Condition for overlapped reader tests."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._next_handle = 100
+        self._states: dict[int, bool] = {}
+
+    def create(self, *_args: Any) -> int:
+        with self._cond:
+            self._next_handle += 1
+            self._states[self._next_handle] = False
+            return self._next_handle
+
+    def set(self, handle: int) -> bool:
+        with self._cond:
+            if handle in self._states:
+                self._states[handle] = True
+                self._cond.notify_all()
+        return True
+
+    def reset(self, handle: int) -> bool:
+        with self._cond:
+            if handle in self._states:
+                self._states[handle] = False
+        return True
+
+    def wait_multiple(self, count: int, handles: Any, _wait_all: Any, _timeout_ms: int) -> int:
+        handle_list = [handles[i] for i in range(count)]
+        with self._cond:
+            while True:
+                # Match Win32 priority: return the lowest-indexed signalled handle first.
+                for idx, handle in enumerate(handle_list):
+                    if self._states.get(handle, False):
+                        return winapi.WAIT_OBJECT_0 + idx
+                self._cond.wait(timeout=0.05)
+
+    def patch_winapi(self, monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
+        defaults: dict[str, Any] = {
+            "_get_directory_handle": lambda _path: 1,
+            "_get_final_path_name": lambda _handle: r"\Device\HarddiskVolume1\fake",
+            "_close_directory_handle": lambda _handle: None,
+            "_cancel_handle_io": lambda _handle: None,
+            "CreateEvent": self.create,
+            "SetEvent": self.set,
+            "ResetEvent": self.reset,
+            "WaitForMultipleObjects": self.wait_multiple,
+            "ReadDirectoryChangesExW": None,
+        }
+        defaults.update(overrides)
+        for attr, replacement in defaults.items():
+            monkeypatch.setattr(winapi, attr, replacement)
+
+
+def test_flush_inflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify flush() waits for an in-flight overlapped read to queue and translate events."""
+    in_flight_entered = threading.Event()
+    release_read = threading.Event()
+    read_released = False
+    fake_events = _FakeWinEvents()
+
+    # Build a synthetic FILE_NOTIFY_INFORMATION payload for FILE_ACTION_ADDED "inflight.txt".
+    name_bytes = "inflight.txt".encode("utf-16-le")
+    header = winapi.FileNotifyInformation(0, FILE_ACTION_CREATED, len(name_bytes), b"")
+    offset = winapi.FileNotifyInformation.FileName.offset
+    raw_buf = ctypes.create_string_buffer(offset + len(name_bytes))
+    ctypes.memmove(raw_buf, ctypes.addressof(header), offset)
+    ctypes.memmove(ctypes.addressof(raw_buf) + offset, name_bytes, len(name_bytes))
+    payload = raw_buf.raw
+
+    issued_count = 0
+
+    def fake_read_directory_changes(
+        _handle: Any,
+        event_buffer: Any,
+        _buffer_len: Any,
+        _recursive: Any,
+        _notify_filter: Any,
+        _nbytes: Any,
+        ov_ptr: Any,
+        _completion_routine: Any,
+    ) -> bool:
+        nonlocal issued_count
+        issued_count += 1
+        if issued_count == 1:
+            ctypes.memmove(event_buffer, payload, len(payload))
+            # Signal read completion so the reader enters GetOverlappedResult for this buffer.
+            fake_events.set(ov_ptr._obj.hEvent)  # noqa: SLF001
+        return True
+
+    def fake_get_overlapped_result(_handle: Any, _ov_ptr: Any, transferred_ptr: Any, wait: Any) -> bool:
+        nonlocal read_released
+        if not read_released:
+            in_flight_entered.set()
+            assert release_read.wait(timeout=5.0)
+            read_released = True
+            transferred_ptr._obj.value = len(payload)  # noqa: SLF001
+            return True
+        # Subsequent non-blocking checks report ERROR_IO_INCOMPLETE; shutdown wait reports aborted.
+        err = OSError("aborted" if wait else "incomplete")
+        err.winerror = winapi.ERROR_OPERATION_ABORTED if wait else winapi.ERROR_IO_INCOMPLETE
+        raise err
+
+    fake_events.patch_winapi(
+        monkeypatch,
+        ReadDirectoryChangesW=fake_read_directory_changes,
+        GetOverlappedResult=fake_get_overlapped_result,
+    )
+
+    event_queue: Queue[Any] = Queue()
+    emitter = WindowsApiEmitter(event_queue, ObservedWatch(temp_dir, recursive=False), timeout=5.0)
+    emitter.start()
+    try:
+        assert in_flight_entered.wait(timeout=2.0)
+
+        # Request flush while the first OS read is still in flight; flush() must not overtake it.
+        flusher = threading.Thread(target=emitter.flush, daemon=True)
+        flusher.start()
+        flusher.join(timeout=0.1)
+        assert flusher.is_alive(), "flush() returned before the in-flight read completed"
+
+        release_read.set()
+        flusher.join(timeout=2.0)
+        assert not flusher.is_alive(), "flush() did not complete after the in-flight read finished"
+
+        # Immediately upon flush() returning, the translated event must already be queued.
+        queued_event, _watch = event_queue.get_nowait()
+        assert isinstance(queued_event, FileCreatedEvent)
+        assert queued_event.src_path == os.path.join(temp_dir, "inflight.txt")
+    finally:
+        release_read.set()
+        emitter.stop()
+        emitter.join(timeout=2.0)
+
+    # Verify stop() wakes pending markers on an unstarted reader and rejects later flushes.
+    unstarted = DirectoryChangeReader(temp_dir, recursive=False)
+    pending = threading.Event()
+    assert unstarted.enqueue_flush(pending)
+    unstarted.stop()
+    assert pending.is_set()
+
+    after_stop = threading.Event()
+    assert not unstarted.enqueue_flush(after_stop)
+    assert after_stop.is_set()
+
+
+def test_flush() -> None:
+    """Verify WindowsApiEmitter.flush() delivers buffered events without waiting for timeout."""
+    watched = mkdtemp()
+    event_queue: Queue[Any] = Queue()
+    emitter = WindowsApiEmitter(event_queue, ObservedWatch(watched, recursive=False), timeout=5.0)
+    # Calling flush() before start() must be a safe no-op.
+    emitter.flush()
+    emitter.start()
+    try:
+        # NTFS completes armed ReadDirectoryChanges* IRPs synchronously inside the
+        # syscall (FsRtlNotifyFullReportChange), so a single flush() call after a
+        # burst of file creations must deliver every event immediately without
+        # waiting for the 5.0s batching timeout.
+        for round_idx in range(5):
+            expected = set()
+            for file_idx in range(10):
+                target = os.path.join(watched, f"flushed_{round_idx}_{file_idx}.txt")
+                with open(target, "wb") as f:
+                    f.write(b"ok")
+                expected.add(target)
+
+            start = monotonic()
+            emitter.flush()
+            assert monotonic() - start < 2.0
+
+            seen = set()
+            while True:
+                try:
+                    event, _watch = event_queue.get_nowait()
+                except Empty:
+                    break
+                if isinstance(event, FileCreatedEvent):
+                    seen.add(event.src_path)
+            assert expected <= seen
+
+        # Concurrent flush() and stop() must both finish cleanly without hanging.
+        flusher = threading.Thread(target=emitter.flush, daemon=True)
+        flusher.start()
+        emitter.stop()
+        flusher.join(timeout=2.0)
+        assert not flusher.is_alive()
+    finally:
+        emitter.stop()
+        emitter.join(timeout=2.0)
+        rm(watched, recursive=True)
+
+    # Calling flush() after stop() must also be a safe no-op.
+    emitter.flush()
+
+
+def test_flush_pending_and_init_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify flush with genuinely pending reads (ERROR_IO_INCOMPLETE) and init handle cleanup."""
+    # Part 1: CreateEvent failure on the 2nd handle must close both dir handle and 1st event handle.
+    closed: list[int] = []
+    create_calls = 0
+
+    def failing_create_event(*_args: Any) -> int:
+        nonlocal create_calls
+        create_calls += 1
+        if create_calls == 1:
+            return 101
+        raise OSError("CreateEvent failed")
+
+    monkeypatch.setattr(winapi, "_get_directory_handle", lambda _path: 99)
+    monkeypatch.setattr(winapi, "_close_directory_handle", lambda h: closed.append(h))
+    monkeypatch.setattr(winapi, "CreateEvent", failing_create_event)
+
+    failing_reader = DirectoryChangeReader(temp_dir, recursive=False)
+    with pytest.raises(OSError, match="CreateEvent failed"):
+        failing_reader._run()  # noqa: SLF001
+    assert set(closed) == {99, 101}
+
+    # Part 2: Concurrent flushes while overlapped read remains genuinely pending (ERROR_IO_INCOMPLETE)
+    # must complete cleanly without cancelling the active watch.
+    cancel_count = 0
+
+    def fake_get_overlapped(_handle: Any, _ov: Any, _transferred: Any, wait: Any) -> bool:
+        err = OSError("aborted" if wait else "incomplete")
+        err.winerror = winapi.ERROR_OPERATION_ABORTED if wait else winapi.ERROR_IO_INCOMPLETE
+        raise err
+
+    def fake_cancel(_handle: Any) -> None:
+        nonlocal cancel_count
+        cancel_count += 1
+
+    _FakeWinEvents().patch_winapi(
+        monkeypatch,
+        _cancel_handle_io=fake_cancel,
+        ReadDirectoryChangesW=lambda *_args: True,
+        GetOverlappedResult=fake_get_overlapped,
+    )
+
+    event_queue: Queue[Any] = Queue()
+    emitter = WindowsApiEmitter(event_queue, ObservedWatch(temp_dir, recursive=False), timeout=5.0)
+    emitter.start()
+    try:
+        flushers = [threading.Thread(target=emitter.flush, daemon=True) for _ in range(3)]
+        for t in flushers:
+            t.start()
+        for t in flushers:
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+        # Active watch must not be cancelled during flush().
+        assert cancel_count == 0
+    finally:
+        emitter.stop()
+        emitter.join(timeout=2.0)

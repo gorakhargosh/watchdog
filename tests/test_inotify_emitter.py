@@ -4,6 +4,7 @@ import errno
 import logging
 import os
 import re
+import threading
 import time
 from queue import Empty, Queue
 from threading import Event
@@ -986,6 +987,77 @@ def test_paired_move_preserved_when_source_dir_moved_out(
         assert any(isinstance(e, DirDeletedEvent) and e.src_path == p("watched", "dir_a") for e in events)
     finally:
         emitter.on_thread_stop()
+        inotify_fd.stop()
+        inotify_fd.join(timeout=5)
+        assert not inotify_fd.is_alive()
+
+
+@pytest.mark.parametrize("use_full_emitter", [False, True])
+def test_flush(p: P, start_watching: StartWatching, event_queue: TestEventQueue, *, use_full_emitter: bool) -> None:
+    emitter = start_watching(path=p(""), use_full_emitter=use_full_emitter)
+    mkfile(p("flushed.txt"))
+    emitter.flush()
+    events = _drain_event_queue(event_queue)
+    assert any(isinstance(e, FileCreatedEvent) and e.src_path == p("flushed.txt") for e in events)
+    emitter.stop()
+    emitter.join(timeout=5)
+    emitter.flush()
+
+
+def test_flush_with_stop(p: P, start_watching: StartWatching) -> None:
+    emitter = start_watching(path=p(""))
+    barrier = threading.Barrier(4)
+    errors: list[BaseException] = []
+
+    def _run_flush() -> None:
+        try:
+            barrier.wait(timeout=5)
+            emitter.flush()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run_flush) for _ in range(3)]
+    for t in threads:
+        t.start()
+    barrier.wait(timeout=5)
+    emitter.stop()
+    emitter.join(timeout=5)
+    for t in threads:
+        t.join(timeout=5)
+        assert not t.is_alive()
+    assert errors == []
+
+
+def test_flush_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Waiters in InotifyFD.flush() must wake if _read_event_buffer raises after drain()."""
+    inotify_fd = InotifyFD()
+    orig_read = inotify_fd._read_event_buffer  # noqa: SLF001
+    read_error_triggered = Event()
+
+    def _failing_read(size: int, timeout_ms: int | None = None) -> bytes:
+        if timeout_ms == 0:
+            read_error_triggered.set()
+            error = "simulated read error"
+            raise OSError(error)
+        return orig_read(size, timeout_ms=timeout_ms)
+
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    monkeypatch.setattr(inotify_fd, "_read_event_buffer", _failing_read)
+    inotify_fd.start()
+    flush_done = Event()
+
+    def _run_flush() -> None:
+        inotify_fd.flush()
+        flush_done.set()
+
+    t = threading.Thread(target=_run_flush)
+    t.start()
+    try:
+        assert flush_done.wait(timeout=5)
+        assert read_error_triggered.is_set()
+        t.join(timeout=5)
+        assert not t.is_alive()
+    finally:
         inotify_fd.stop()
         inotify_fd.join(timeout=5)
         assert not inotify_fd.is_alive()

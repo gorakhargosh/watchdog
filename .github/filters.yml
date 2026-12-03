@@ -55,6 +55,7 @@ core:
   - "src/watchdog/utils/bricks.py"
   - "src/watchdog/utils/delayed_queue.py"
   - "src/watchdog/utils/dirsnapshot.py"
+  - "src/watchdog/utils/flush.py"
   - "src/watchdog/utils/patterns.py"
   - "src/watchdog/utils/platform.py"
   - "src/watchdog/utils/watch_tree.py"

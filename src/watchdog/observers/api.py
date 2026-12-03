@@ -6,12 +6,20 @@ import os
 import queue
 import threading
 from collections import defaultdict
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from watchdog.events import FileSystemMovedEvent
 from watchdog.utils import BaseThread
 from watchdog.utils.bricks import _EMPTY, SkipRepeatsQueue
+from watchdog.utils.sync import (
+    ScannedEntry,
+    make_synthetic_created_event,
+    reconcile_startup_events,
+    resolve_path,
+    scan_existing_paths,
+)
 
 if TYPE_CHECKING:
     import types
@@ -27,6 +35,14 @@ DEFAULT_EMITTER_TIMEOUT: Seconds = 1.0
 DEFAULT_OBSERVER_TIMEOUT: Seconds = 1.0
 
 
+def _matches_event_filter(
+    event: FileSystemEvent,
+    event_filter: frozenset[type[FileSystemEvent]] | None,
+) -> bool:
+    """Return True if ``event`` matches ``event_filter`` (or if no filter is set)."""
+    return event_filter is None or any(isinstance(event, cls) for cls in event_filter)
+
+
 class _DrainSentinel:
     """Internal FIFO barrier placed on the event queue to wait for prior events to dispatch.
 
@@ -39,6 +55,80 @@ class _DrainSentinel:
     def __init__(self) -> None:
         self.done_event = threading.Event()
         self.completed = False
+
+
+class _StartupSyncState:
+    """Per-sync startup state buffering live events until the barrier arrives.
+
+    Removed immediately when ``_StartupSyncBarrier`` is processed (or when the
+    sync is cancelled/unscheduled), keeping steady-state overhead at zero.
+    """
+
+    __slots__ = (
+        "buffered_events",
+        "buffering_active",
+        "cancel_event",
+        "emitter",
+        "started",
+        "target_handlers",
+        "unfiltered_acquired",
+        "watch",
+        "worker",
+    )
+
+    def __init__(
+        self,
+        watch: ObservedWatch,
+        emitter: EventEmitter,
+        handler: FileSystemEventHandler,
+        *,
+        buffering_active: bool = True,
+    ) -> None:
+        self.watch = watch
+        self.emitter = emitter
+        self.target_handlers: set[FileSystemEventHandler] = {handler}
+        self.buffered_events: list[FileSystemEvent] = []
+        # For dynamic schedule() on an already-running observer, starts False so
+        # pre-registration events already sitting in event_queue are not delivered
+        # to the new handler; flipped True when _StartupSyncStart is popped.
+        self.buffering_active = buffering_active
+        self.cancel_event = threading.Event()
+        self.started = False
+        self.unfiltered_acquired = False
+        self.worker: threading.Thread | None = None
+
+
+class _SyncStatus(StrEnum):
+    """Lifecycle status carried by ``_StartupSyncBarrier`` on ``event_queue``."""
+
+    START = "start"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class _StartupSyncBarrier:
+    """Internal FIFO control barrier on ``event_queue`` for a startup sync session.
+
+    Uses default identity equality so ``SkipRepeatsQueue`` never deduplicates
+    a barrier against any other queued item. ``_SyncStatus.START`` marks the
+    dynamic-registration boundary; terminal statuses end the sync session and
+    discard its state.
+    """
+
+    __slots__ = ("error", "scanned", "status", "sync_state")
+
+    def __init__(
+        self,
+        sync_state: _StartupSyncState,
+        status: _SyncStatus,
+        scanned: list[ScannedEntry] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.sync_state = sync_state
+        self.status = status
+        self.scanned = scanned if scanned is not None else []
+        self.error = error
 
 
 class EventQueue(SkipRepeatsQueue):
@@ -113,9 +203,7 @@ class ObservedWatch:
         self.event_filter = frozenset(event_filter) if event_filter is not None else None
 
         self.is_file = os.path.isfile(raw_path)
-        self.resolved_path = (
-            os.path.realpath(os.path.abspath(raw_path)) if follow_symlink else os.path.abspath(raw_path)
-        )
+        self.resolved_path = resolve_path(raw_path, follow_symlink=follow_symlink)
 
         if self.is_file:
             self.path = os.path.dirname(self.resolved_path)
@@ -191,6 +279,13 @@ class EventEmitter(BaseThread):
         self._watch = watch
         self._timeout = timeout
         self._event_filter = frozenset(event_filter) if event_filter is not None else None
+        # Reference count of active emit_existing startup syncs on this emitter,
+        # guarded by its own lock (never BaseObserver._lock) for free-threaded safety.
+        # While > 0, queue_event() lets all lifecycle events reach dispatch_events()
+        # so startup reconciliation sees deletes/moves even when event_filter is set;
+        # dispatch_events() still applies watch.event_filter before handler delivery.
+        self._filter_lock = threading.Lock()
+        self._unfiltered_sync_count = 0
         self._exception: Exception | None = None
         self._on_exit: Callable[[EventEmitter, Exception | None], None] | None = None
 
@@ -217,6 +312,16 @@ class EventEmitter(BaseThread):
             except Exception:
                 logger.exception("Error in emitter exit callback for %r", self.watch)
 
+    def _begin_unfiltered_sync(self) -> None:
+        """Temporarily bypass emitter-side ``event_filter`` during startup sync."""
+        with self._filter_lock:
+            self._unfiltered_sync_count += 1
+
+    def _end_unfiltered_sync(self) -> None:
+        """Release one startup-sync reference on the emitter-side filter bypass."""
+        with self._filter_lock:
+            self._unfiltered_sync_count = max(0, self._unfiltered_sync_count - 1)
+
     def queue_event(self, event: FileSystemEvent) -> None:
         """Queues a single event.
 
@@ -226,8 +331,28 @@ class EventEmitter(BaseThread):
             An instance of :class:`watchdog.events.FileSystemEvent`
             or a subclass.
         """
-        if self._event_filter is None or any(isinstance(event, cls) for cls in self._event_filter):
+        # Bypass emitter-side event_filter while a startup sync is active so
+        # reconciliation can observe deletes/moves; BaseObserver filters delivery.
+        if self._event_filter is None:
             self._event_queue.put((event, self.watch))
+            return
+        with self._filter_lock:
+            bypass_filter = self._unfiltered_sync_count > 0
+        if bypass_filter or _matches_event_filter(event, self._event_filter):
+            self._event_queue.put((event, self.watch))
+
+    def _enqueue_snapshot_sync(
+        self,
+        enqueue_barrier: Callable[[list[ScannedEntry]], None],
+    ) -> bool:
+        """Synchronously enqueue a startup snapshot barrier if the emitter
+        already maintains an in-memory snapshot synchronized with its queue
+        (e.g. :class:`~watchdog.observers.polling.PollingEmitter`).
+
+        Returns ``True`` if handled directly, or ``False`` to use the standard
+        background scan + :meth:`flush` worker.
+        """
+        return False
 
     def queue_events(self, timeout: Seconds) -> None:
         """Override this method to populate the event queue with events
@@ -253,7 +378,6 @@ class EventEmitter(BaseThread):
         Does nothing by default on backends without explicit flush support
         (for example, polling emitters).
         """
-        # TODO: Implement backend-specific flush() for InotifyEmitter and WindowsApiEmitter.
 
     def run(self) -> None:
         exit_error: Exception | None = None
@@ -390,6 +514,7 @@ class BaseObserver(EventDispatcher):
         self._handlers: defaultdict[ObservedWatch, set[FileSystemEventHandler]] = defaultdict(set)
         self._emitters: set[EventEmitter] = set()
         self._emitter_for_watch: dict[ObservedWatch, EventEmitter] = {}
+        self._startup_syncs: defaultdict[ObservedWatch, list[_StartupSyncState]] = defaultdict(list)
         self._draining = False
         self._drain_completed: bool | None = None
 
@@ -480,13 +605,22 @@ class BaseObserver(EventDispatcher):
 
     def on_thread_start(self) -> None:
         """Start all scheduled emitters before the observer thread begins dispatching."""
+        pending_syncs: list[_StartupSyncState] = []
         with self._lock:
             for emitter in self._emitters.copy():
                 try:
                     emitter.start()
                 except Exception:
+                    for sync_state in list(self._startup_syncs.get(emitter.watch, ())):
+                        self._release_startup_sync(sync_state)
                     self._remove_emitter(emitter)
                     raise
+                for sync_state in self._startup_syncs.get(emitter.watch, ()):
+                    if not sync_state.started:
+                        sync_state.started = True
+                        pending_syncs.append(sync_state)
+        for sync_state in pending_syncs:
+            self._launch_startup_sync(sync_state)
 
     def __enter__(self) -> Self:
         """Context manager entry. Starts the observer if not already running."""
@@ -513,6 +647,7 @@ class BaseObserver(EventDispatcher):
         recursive: bool = False,
         event_filter: list[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
+        emit_existing: bool = False,
     ) -> ObservedWatch:
         """Schedules watching a path and calls appropriate methods specified
         in the given event handler in response to file system events.
@@ -540,10 +675,23 @@ class BaseObserver(EventDispatcher):
             ``True`` if symlinks should be followed; ``False`` otherwise.
         :type follow_symlink:
             ``bool``
+        :param emit_existing:
+            If ``True``, emit synthetic :class:`~watchdog.events.DirCreatedEvent`
+            and :class:`~watchdog.events.FileCreatedEvent` instances
+            (``is_synthetic=True``) for entries already present under ``path``
+            when the watch starts, reconciled against concurrent live events
+            via a backend flush barrier (or snapshot lock on polling emitters).
+            This is a best-effort initial snapshot reconciled against observed
+            live events: unseen descendants of a directory moved or deleted
+            before the scanner visits it cannot be reconstructed unless the
+            backend emits per-child events. Defaults to ``False``.
+        :type emit_existing:
+            ``bool``
         :return:
             An :class:`ObservedWatch` object instance representing
             a watch.
         """
+        sync_to_launch: _StartupSyncState | None = None
         with self._lock:
             if self._draining:
                 error = "Cannot schedule a watch while the observer is draining"
@@ -569,8 +717,27 @@ class BaseObserver(EventDispatcher):
                 except BaseException:
                     self._remove_emitter(emitter)
                     raise
+            else:
+                emitter = self._emitter_for_watch[watch]
+
             self._add_handler_for_watch(event_handler, watch)
             self._watches.add(watch)
+
+            if emit_existing:
+                is_running = self.is_alive() and self.should_keep_running()
+                # Linearization point for dynamic schedule(): START is placed into
+                # event_queue before schedule() returns and before scan_existing_paths()
+                # starts. Any event queued before START happened prior to the scan (so its
+                # filesystem effect is captured by the scan); any event queued after START
+                # (including everything after schedule() returns) is guaranteed to be buffered.
+                sync_state = self._register_startup_sync(watch, emitter, event_handler, buffering_active=not is_running)
+                if is_running:
+                    sync_state.started = True
+                    self._enqueue_startup_barrier(_StartupSyncBarrier(sync_state, _SyncStatus.START))
+                    sync_to_launch = sync_state
+
+        if sync_to_launch is not None:
+            self._launch_startup_sync(sync_to_launch)
         return watch
 
     def add_handler_for_watch(self, event_handler: FileSystemEventHandler, watch: ObservedWatch) -> None:
@@ -611,6 +778,10 @@ class BaseObserver(EventDispatcher):
             # indexing it here would resurrect a watch that unschedule() already
             # removed, leaving a permanent empty-set entry behind.
             self._handlers.get(watch, set()).remove(event_handler)
+            for sync_state in list(self._startup_syncs.get(watch, ())):
+                sync_state.target_handlers.discard(event_handler)
+                if not sync_state.target_handlers:
+                    self._release_startup_sync(sync_state)
 
     def unschedule(self, watch: ObservedWatch) -> None:
         """Unschedules a watch.
@@ -623,6 +794,8 @@ class BaseObserver(EventDispatcher):
         """
         with self._lock:
             emitter = self._emitter_for_watch[watch]
+            for sync_state in list(self._startup_syncs.get(watch, ())):
+                self._release_startup_sync(sync_state)
             del self._handlers[watch]
             self._remove_emitter(emitter)
             self._watches.remove(watch)
@@ -630,6 +803,9 @@ class BaseObserver(EventDispatcher):
     def unschedule_all(self) -> None:
         """Unschedules all watches and detaches all associated event handlers."""
         with self._lock:
+            for sync_list in list(self._startup_syncs.values()):
+                for sync_state in list(sync_list):
+                    self._release_startup_sync(sync_state)
             self._handlers.clear()
             self._watches.clear()
             emitters = self._detach_emitters()
@@ -659,6 +835,19 @@ class BaseObserver(EventDispatcher):
             self._draining = True
             emitters = list(self._emitters)
         self._stop_and_join_emitters(emitters)
+
+        # Wait for any in-flight startup scan workers to enqueue their barriers
+        # before placing _DrainSentinel on event_queue so startup events drain cleanly.
+        with self._lock:
+            workers = [
+                sync_state.worker
+                for sync_list in self._startup_syncs.values()
+                for sync_state in sync_list
+                if sync_state.worker is not None and sync_state.worker.is_alive()
+            ]
+        for worker in workers:
+            with contextlib.suppress(RuntimeError):
+                worker.join(timeout=drain_timeout)
 
         if not self.is_alive():
             return False
@@ -700,6 +889,153 @@ class BaseObserver(EventDispatcher):
     def on_thread_stop(self) -> None:
         self.unschedule_all()
 
+    def _register_startup_sync(
+        self,
+        watch: ObservedWatch,
+        emitter: EventEmitter,
+        handler: FileSystemEventHandler,
+        *,
+        buffering_active: bool = True,
+    ) -> _StartupSyncState:
+        """Create and register a startup sync session; caller must hold ``self._lock``."""
+        sync_state = _StartupSyncState(watch, emitter, handler, buffering_active=buffering_active)
+        # Keep the emitter unfiltered until this sync finishes or is cancelled;
+        # a counter (not a bool) handles overlapping syncs on the same emitter.
+        emitter._begin_unfiltered_sync()  # noqa: SLF001
+        sync_state.unfiltered_acquired = True
+        self._startup_syncs[watch].append(sync_state)
+        return sync_state
+
+    def _release_startup_sync(self, sync_state: _StartupSyncState) -> None:
+        """Detach and cancel a startup sync session; caller must hold ``self._lock``."""
+        sync_state.cancel_event.set()
+        if sync_state.unfiltered_acquired:
+            sync_state.emitter._end_unfiltered_sync()  # noqa: SLF001
+            sync_state.unfiltered_acquired = False
+        sync_list = self._startup_syncs.get(sync_state.watch)
+        if sync_list is not None:
+            with contextlib.suppress(ValueError):
+                sync_list.remove(sync_state)
+            if not sync_list:
+                del self._startup_syncs[sync_state.watch]
+
+    def _enqueue_startup_barrier(self, barrier: _StartupSyncBarrier) -> None:
+        """Enqueue a startup barrier unless the dispatcher has already exited."""
+        with self._drain_lock:
+            if not self._dispatcher_exited:
+                self.event_queue.put(barrier)
+
+    def _launch_startup_sync(self, sync_state: _StartupSyncState) -> None:
+        """Start the startup scan for ``sync_state`` outside ``self._lock``."""
+        if sync_state.cancel_event.is_set():
+            return
+
+        # Polling emitters already hold an in-memory snapshot synchronized with
+        # event_queue under their own lock — copy and enqueue the barrier directly.
+        def _enqueue_snapshot(entries: list[ScannedEntry]) -> None:
+            self._enqueue_startup_barrier(_StartupSyncBarrier(sync_state, _SyncStatus.COMPLETED, entries))
+
+        if sync_state.emitter._enqueue_snapshot_sync(_enqueue_snapshot):  # noqa: SLF001
+            return
+
+        worker = threading.Thread(
+            target=self._run_startup_sync,
+            args=(sync_state,),
+            name=f"watchdog-emit-existing-{id(sync_state):x}",
+            daemon=True,
+        )
+        with self._lock:
+            if sync_state.cancel_event.is_set() or sync_state.worker is not None:
+                return
+            sync_state.worker = worker
+        worker.start()
+
+    def _run_startup_sync(self, sync_state: _StartupSyncState) -> None:
+        """Background worker: scan existing entries, flush emitter, enqueue barrier."""
+        status = _SyncStatus.COMPLETED
+        scanned: list[ScannedEntry] = []
+        error: Exception | None = None
+        try:
+            scanned = scan_existing_paths(sync_state.watch, sync_state.cancel_event)
+            if sync_state.cancel_event.is_set():
+                status = _SyncStatus.CANCELLED
+                scanned = []
+            else:
+                sync_state.emitter.flush()
+                if sync_state.cancel_event.is_set():
+                    status = _SyncStatus.CANCELLED
+                    scanned = []
+        except Exception as exc:
+            if sync_state.cancel_event.is_set():
+                status = _SyncStatus.CANCELLED
+            else:
+                status = _SyncStatus.FAILED
+                error = exc
+            scanned = []
+        finally:
+            self._enqueue_startup_barrier(_StartupSyncBarrier(sync_state, status, scanned, error))
+
+    def _dispatch_to_handlers(
+        self,
+        event: FileSystemEvent,
+        watch: ObservedWatch,
+        handlers: list[FileSystemEventHandler],
+    ) -> None:
+        """Dispatch ``event`` to each still-registered handler in ``handlers``."""
+        for handler in handlers:
+            with self._lock:
+                is_active = handler in self._handlers.get(watch, ())
+            if is_active:
+                event.watch_path = watch.path  # type: ignore[attr-defined]
+                try:
+                    handler.dispatch(event)
+                except Exception:
+                    logger.exception("Error dispatching event %r to handler %r", event, handler)
+
+    def _handle_startup_barrier(self, barrier: _StartupSyncBarrier) -> None:
+        """Process a startup sync barrier, emit reconciled events, and drop sync state."""
+        sync_state = barrier.sync_state
+        watch = sync_state.watch
+        if barrier.status is _SyncStatus.START:
+            with self._lock:
+                sync_state.buffering_active = True
+            return
+        with self._lock:
+            active_list = self._startup_syncs.get(watch)
+            if active_list is None or sync_state not in active_list:
+                return
+            self._release_startup_sync(sync_state)
+            registered = self._handlers.get(watch, ())
+            target_handlers = [h for h in sync_state.target_handlers if h in registered]
+            buffered = sync_state.buffered_events
+            sync_state.buffered_events = []
+
+        if barrier.status is _SyncStatus.CANCELLED or not target_handlers:
+            return
+
+        if barrier.status is _SyncStatus.FAILED:
+            logger.warning("Startup emit_existing scan failed for %r: %s", watch, barrier.error)
+            for live_event in buffered:
+                if _matches_event_filter(live_event, watch.event_filter):
+                    self._dispatch_to_handlers(live_event, watch, target_handlers)
+            return
+
+        root_path = watch.raw_path if watch.is_file else watch.path
+        preexisting = reconcile_startup_events(
+            barrier.scanned,
+            buffered,
+            root_path=root_path,
+            resolved_root_path=watch.resolved_path,
+            is_file=watch.is_file,
+        )
+        for entry in preexisting:
+            synthetic_event = make_synthetic_created_event(entry)
+            if _matches_event_filter(synthetic_event, watch.event_filter):
+                self._dispatch_to_handlers(synthetic_event, watch, target_handlers)
+        for live_event in buffered:
+            if _matches_event_filter(live_event, watch.event_filter):
+                self._dispatch_to_handlers(live_event, watch, target_handlers)
+
     def dispatch_events(self, event_queue: EventQueue) -> None:
         entry = event_queue.get(block=True)
         try:
@@ -711,23 +1047,20 @@ class BaseObserver(EventDispatcher):
                     entry.completed = True
                     entry.done_event.set()
                     return
+                if isinstance(entry, _StartupSyncBarrier):
+                    self._handle_startup_barrier(entry)
+                    return
 
             event, watch = entry
 
             if watch.is_file:
                 target = watch.resolved_path
-                src_path = (
-                    os.path.realpath(os.path.abspath(event.src_path))
-                    if watch.follow_symlink
-                    else os.path.abspath(event.src_path)
+                src_path = resolve_path(event.src_path, follow_symlink=watch.follow_symlink)
+                dest_path = (
+                    resolve_path(event.dest_path, follow_symlink=watch.follow_symlink)
+                    if isinstance(event, FileSystemMovedEvent) and event.dest_path
+                    else None
                 )
-                dest_path = None
-                if isinstance(event, FileSystemMovedEvent) and event.dest_path:
-                    dest_path = (
-                        os.path.realpath(os.path.abspath(event.dest_path))
-                        if watch.follow_symlink
-                        else os.path.abspath(event.dest_path)
-                    )
                 if src_path != target and dest_path != target:
                     return
 
@@ -740,16 +1073,18 @@ class BaseObserver(EventDispatcher):
             # Handlers are dispatched without holding self._lock to avoid blocking
             # concurrent calls to schedule(), unschedule(), or stop().
             with self._lock:
-                handlers = list(self._handlers.get(watch, ()))
+                active_syncs = self._startup_syncs.get(watch)
+                if active_syncs:
+                    syncing_handlers: set[FileSystemEventHandler] = set()
+                    for sync_state in active_syncs:
+                        if sync_state.buffering_active:
+                            sync_state.buffered_events.append(event)
+                        syncing_handlers.update(sync_state.target_handlers)
+                    handlers = [h for h in self._handlers.get(watch, ()) if h not in syncing_handlers]
+                else:
+                    handlers = list(self._handlers.get(watch, ()))
 
-            for handler in handlers:
-                with self._lock:
-                    is_active = handler in self._handlers.get(watch, ())
-                if is_active:
-                    event.watch_path = watch.path
-                    try:
-                        handler.dispatch(event)
-                    except Exception:
-                        logger.exception("Error dispatching event %r to handler %r", event, handler)
+            if handlers and _matches_event_filter(event, watch.event_filter):
+                self._dispatch_to_handlers(event, watch, handlers)
         finally:
             event_queue.task_done()
