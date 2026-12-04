@@ -19,7 +19,7 @@ INVALID_WATCH_DESCRIPTOR: int = -1
 class DirNode(Generic[DescriptorT]):
     """N-ary directory tree node for hierarchical watch tracking."""
 
-    __slots__ = ("children", "name", "parent", "wd")
+    __slots__ = ("children", "files", "name", "parent", "wd")
 
     def __init__(
         self,
@@ -31,6 +31,7 @@ class DirNode(Generic[DescriptorT]):
         self.wd: DescriptorT = wd
         self.parent = parent
         self.children: dict[bytes, DirNode[DescriptorT]] = {}
+        self.files: set[bytes] = set()  # names of the files known to live here
 
 
 class WatchTree(Generic[DescriptorT]):
@@ -183,6 +184,18 @@ class WatchTree(Generic[DescriptorT]):
         if parent is not None and parent.children.get(node.name) is node:
             parent.children.pop(node.name, None)
 
+    def add_file(self, directory: bytes, name: bytes) -> None:
+        """Record that ``name`` lives in ``directory``."""
+        node = self.find_node_by_path(directory)
+        if node is not None:
+            node.files.add(name)
+
+    def remove_file(self, directory: bytes, name: bytes) -> None:
+        """Forget that ``name`` lives in ``directory``."""
+        node = self.find_node_by_path(directory)
+        if node is not None:
+            node.files.discard(name)
+
     def prune_empty_ancestors(self, node: DirNode[DescriptorT]) -> None:
         curr: DirNode[DescriptorT] | None = node
         while curr is not None and curr is not self.root:
@@ -196,14 +209,18 @@ class WatchTree(Generic[DescriptorT]):
         if self.root is not None and not self.root.children and self.root.wd == self._invalid_wd:
             self.root = None
 
-    def detach_subtree(self, node: DirNode[DescriptorT], path: bytes) -> tuple[list[bytes], list[DescriptorT]]:
+    def detach_subtree(
+        self, node: DirNode[DescriptorT], path: bytes
+    ) -> tuple[list[bytes], list[DescriptorT], list[bytes]]:
         """Detach ``node`` and its descendants from the tree.
 
-        Returns the paths of the detached descendants and the descriptors that
-        are no longer tracked, so the caller can remove the matching kernel watches.
+        Returns the paths of the detached descendants, the descriptors that
+        are no longer tracked, and the paths of the files that were known to
+        live below ``node`` (see :meth:`add_file`), so the caller can remove
+        the matching kernel watches and report the files it tracked.
         """
         if node is self.root:
-            return [], []
+            return [], [], []
 
         if node.parent is not None and node.parent.children.get(node.name) is node:
             node.parent.children.pop(node.name, None)
@@ -211,6 +228,7 @@ class WatchTree(Generic[DescriptorT]):
 
         sub_paths: list[bytes] = []
         wds: list[DescriptorT] = []
+        files: list[bytes] = []
         stack: list[tuple[DirNode[DescriptorT], bytes]] = [(node, path)]
         while stack:
             curr, curr_path = stack.pop()
@@ -219,11 +237,13 @@ class WatchTree(Generic[DescriptorT]):
             if curr.wd != self._invalid_wd:
                 wds.append(curr.wd)
                 self.nodes_by_wd.pop(curr.wd, None)
+            files.extend(os.path.join(curr_path, name) for name in curr.files)
             for name, child in reversed(curr.children.items()):
                 stack.append((child, os.path.join(curr_path, name)))
             curr.children.clear()
+            curr.files.clear()
             curr.parent = None
-        return sub_paths, wds
+        return sub_paths, wds, files
 
     def remove_wd(self, wd: DescriptorT) -> None:
         """Forget the descriptor ``wd`` and prune the nodes left without a watch or children."""
