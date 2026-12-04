@@ -7,7 +7,7 @@ import stat
 import struct
 import threading
 from ctypes.wintypes import DWORD
-from queue import Empty, Queue
+from queue import Empty, Queue, SimpleQueue
 from time import monotonic, sleep
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -15,10 +15,15 @@ from unittest.mock import patch
 import pytest
 
 from watchdog.events import (
+    DirAttribEvent,
     DirCreatedEvent,
+    DirDeletedEvent,
+    DirModifiedEvent,
     DirMovedEvent,
     EventsLostEvent,
     FileAttribEvent,
+    FileCreatedEvent,
+    FileDeletedEvent,
     FileMovedEvent,
     FileSystemEventHandler,
 )
@@ -44,6 +49,7 @@ from watchdog.observers.winapi import (
     FILE_ACTION_OVERFLOW,
     FILE_ACTION_RENAMED_NEW_NAME,
     FILE_ACTION_RENAMED_OLD_NAME,
+    FILE_ATTRIBUTE_DIRECTORY,
     FILE_NOTIFY_CHANGE_DIR_NAME,
     FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_ACCESS,
@@ -54,6 +60,9 @@ from watchdog.observers.winapi import (
     WinAPINativeEvent,
     _drop_case_only_rename_deletions,
     _generate_observed_path_deleted_event,
+    _get_directory_handle,
+    _get_final_path_name,
+    _is_observed_path_deleted,
     _parse_event_buffer,
     _parse_extended_event_buffer,
 )
@@ -523,7 +532,7 @@ def test_parse_extended_event_buffer_modified(last_change_time, last_mod_time, e
         + name
     )
     events = _parse_extended_event_buffer(buffer)
-    assert events == [(FILE_ACTION_MODIFIED, "test.txt", expected_attrib)]
+    assert events == [WinAPINativeEvent(FILE_ACTION_MODIFIED, "test.txt", is_attrib=expected_attrib, is_directory=None)]
 
 
 def test_winapi_native_event_is_attrib():
@@ -687,7 +696,7 @@ def test_notify_filter_rejects_unusable_values(notify_filter, error_type, factor
 def test_generate_observed_path_deleted_event():
     buf_extended = _generate_observed_path_deleted_event(extended=True)
     events_extended = _parse_extended_event_buffer(buf_extended)
-    assert events_extended == [(FILE_ACTION_DELETED_SELF, ".", False)]
+    assert events_extended == [WinAPINativeEvent(FILE_ACTION_DELETED_SELF, ".", is_attrib=False, is_directory=None)]
 
     buf_standard = _generate_observed_path_deleted_event(extended=False)
     events_standard = _parse_event_buffer(buf_standard)
@@ -712,3 +721,251 @@ def test_directory_change_reader_is_a_daemon_thread():
         assert reader._reader_thread.daemon  # noqa: SLF001
     finally:
         reader.stop()
+
+
+def _pack_notify_record(
+    action: int,
+    filename: str,
+    *,
+    extended: bool,
+    has_next: bool,
+    attrib: bool = False,
+    file_attributes: int = 0,
+) -> bytes:
+    """Pack one 4-byte-aligned standard or extended notification record."""
+    name_bytes = filename.encode("utf-16-le")
+    header_struct = winapi._FNEI_HEADER if extended else winapi._FNI_HEADER  # noqa: SLF001
+    unpadded = header_struct.size + len(name_bytes)
+    # ReadDirectoryChangesW aligns every entry to a 4-byte DWORD boundary.
+    padded = (unpadded + 3) & ~3
+    next_offset = padded if has_next else 0
+    if extended:
+        header = header_struct.pack(
+            next_offset, action, 0, 100, 200 if attrib else 100, 0, 0, 0, file_attributes, 0, 0, 0, len(name_bytes)
+        )
+    else:
+        header = header_struct.pack(next_offset, action, len(name_bytes))
+    return header + name_bytes + (b"\x00" * (padded - unpadded))
+
+
+def test_parse_buffers() -> None:
+    """Verify offset-based multi-record parsing, layout parity, and truncated-header bounds."""
+    assert winapi._FNI_HEADER.size == winapi.FileNotifyInformation.FileName.offset  # noqa: SLF001
+    assert winapi._FNEI_HEADER.size == winapi.FileNotifyExtendedInformation.FileName.offset  # noqa: SLF001
+    assert _parse_event_buffer(b"") == []
+    assert _parse_extended_event_buffer(b"") == []
+
+    standard_buf = _pack_notify_record(
+        FILE_ACTION_CREATED, "a.txt", extended=False, has_next=True
+    ) + _pack_notify_record(FILE_ACTION_MODIFIED, "\ufeffbom.txt", extended=False, has_next=False)
+    assert _parse_event_buffer(standard_buf) == [
+        (FILE_ACTION_CREATED, "a.txt"),
+        (FILE_ACTION_MODIFIED, "\ufeffbom.txt"),
+    ]
+
+    extended_buf = (
+        _pack_notify_record(
+            FILE_ACTION_MODIFIED, "meta.txt", extended=True, has_next=True, attrib=True, file_attributes=0x20
+        )
+        + _pack_notify_record(
+            FILE_ACTION_DELETED,
+            "old_dir",
+            extended=True,
+            has_next=True,
+            attrib=False,
+            file_attributes=FILE_ATTRIBUTE_DIRECTORY,
+        )
+        + _pack_notify_record(
+            FILE_ACTION_CREATED, "unknown.txt", extended=True, has_next=False, attrib=False, file_attributes=0
+        )
+    )
+    assert _parse_extended_event_buffer(extended_buf) == [
+        WinAPINativeEvent(FILE_ACTION_MODIFIED, "meta.txt", is_attrib=True, is_directory=False),
+        WinAPINativeEvent(FILE_ACTION_DELETED, "old_dir", is_attrib=False, is_directory=True),
+        WinAPINativeEvent(FILE_ACTION_CREATED, "unknown.txt", is_attrib=False, is_directory=None),
+    ]
+
+    # Truncated headers must fail predictably with struct.error.
+    with pytest.raises(struct.error):
+        _parse_event_buffer(b"\x00\x00\x00\x00")
+    with pytest.raises(struct.error):
+        _parse_extended_event_buffer(b"\x00\x00\x00\x00")
+
+
+def test_event_slots() -> None:
+    """Verify ``WinAPINativeEvent`` uses ``__slots__`` while preserving value hashing."""
+    event = WinAPINativeEvent(FILE_ACTION_CREATED, "example.txt")
+    assert hasattr(WinAPINativeEvent, "__slots__")
+    assert not hasattr(event, "__dict__")
+    assert hash(event) == hash(WinAPINativeEvent(FILE_ACTION_CREATED, "example.txt"))
+    with pytest.raises(AttributeError):
+        event.extra_attr = True  # type: ignore[attr-defined]
+
+
+def test_reader_queue() -> None:
+    """Verify ``DirectoryChangeReader._buf_queue`` uses ``SimpleQueue`` and drains batches."""
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+    assert isinstance(reader._buf_queue, SimpleQueue)  # noqa: SLF001
+    assert reader.get_events(0) == []
+
+    reader._buf_queue.put((_pack_notify_record(FILE_ACTION_CREATED, "one.txt", extended=False, has_next=False), False))  # noqa: SLF001
+    reader._buf_queue.put(  # noqa: SLF001
+        (_pack_notify_record(FILE_ACTION_MODIFIED, "two.txt", extended=True, has_next=False, attrib=True), True)
+    )
+    assert reader.get_events(0) == [
+        WinAPINativeEvent(FILE_ACTION_CREATED, "one.txt", is_attrib=False, is_directory=None),
+        WinAPINativeEvent(FILE_ACTION_MODIFIED, "two.txt", is_attrib=True, is_directory=None),
+    ]
+
+
+def test_emitter_isdir_attrs() -> None:
+    """Verify ``WindowsApiEmitter`` uses ``is_directory`` without ``os.path.isdir()`` syscalls (#92, #1153)."""
+    watched = mkdtemp()
+    existing_dir = os.path.join(watched, "fallback_dir")
+    os.makedirs(existing_dir)
+    watch = ObservedWatch(watched, recursive=False)
+    event_queue: Queue = Queue()
+    emitter = WindowsApiEmitter(event_queue, watch, timeout=0.1)
+
+    class StubReader:
+        def __init__(self, batches: list[list[WinAPINativeEvent]]) -> None:
+            self.batches = batches
+
+        def get_events(self, timeout: float) -> list[WinAPINativeEvent]:
+            return self.batches.pop(0) if self.batches else []
+
+        def stop(self) -> None:
+            pass
+
+    # Batch 1: FileAttributes known -> must not call os.path.isdir() at all.
+    known_batch = [
+        WinAPINativeEvent(FILE_ACTION_CREATED, "new_dir", is_directory=True),
+        WinAPINativeEvent(FILE_ACTION_CREATED, "new_file.txt", is_directory=False),
+        WinAPINativeEvent(FILE_ACTION_MODIFIED, "new_dir", is_attrib=False, is_directory=True),
+        WinAPINativeEvent(FILE_ACTION_MODIFIED, "new_dir", is_attrib=True, is_directory=True),
+        WinAPINativeEvent(FILE_ACTION_RENAMED_OLD_NAME, "old_d", is_directory=True),
+        WinAPINativeEvent(FILE_ACTION_RENAMED_NEW_NAME, "ren_d", is_directory=True),
+        WinAPINativeEvent(FILE_ACTION_DELETED, "gone_dir", is_directory=True),
+        WinAPINativeEvent(FILE_ACTION_DELETED, "gone_file.txt", is_directory=False),
+    ]
+    # Batch 2: Legacy ReadDirectoryChangesW fallback (is_directory=None).
+    fallback_batch = [
+        WinAPINativeEvent(FILE_ACTION_CREATED, "fallback_dir", is_directory=None),
+        WinAPINativeEvent(FILE_ACTION_DELETED, "unknown_gone", is_directory=None),
+    ]
+    emitter._reader = StubReader([known_batch, fallback_batch])  # noqa: SLF001
+
+    with patch("os.path.isdir", side_effect=AssertionError("os.path.isdir should not be called")):
+        emitter.queue_events(0)
+
+    emitter.queue_events(0)
+
+    emitted = []
+    while not event_queue.empty():
+        emitted.append(event_queue.get_nowait()[0])
+
+    assert emitted == [
+        DirCreatedEvent(os.path.join(watched, "new_dir")),
+        FileCreatedEvent(os.path.join(watched, "new_file.txt")),
+        DirModifiedEvent(os.path.join(watched, "new_dir")),
+        DirAttribEvent(os.path.join(watched, "new_dir")),
+        DirMovedEvent(os.path.join(watched, "old_d"), os.path.join(watched, "ren_d")),
+        DirDeletedEvent(os.path.join(watched, "gone_dir")),
+        FileDeletedEvent(os.path.join(watched, "gone_file.txt")),
+        DirCreatedEvent(existing_dir),
+        FileDeletedEvent(os.path.join(watched, "unknown_gone")),
+    ]
+
+
+def test_path_deleted_live() -> None:
+    """Verify ``_is_observed_path_deleted`` on existing, deleted, renamed, and replaced dirs (#1154)."""
+    base = mkdtemp()
+    watched = os.path.join(base, "watched")
+    os.mkdir(watched)
+    handle = _get_directory_handle(watched)
+    try:
+        initial_nt = _get_final_path_name(handle)
+        assert not _is_observed_path_deleted(handle, initial_nt)
+        os.rmdir(watched)
+        assert _is_observed_path_deleted(handle, initial_nt)
+    finally:
+        winapi._close_directory_handle(handle)  # noqa: SLF001
+
+    # Atomic replace: moving watched away and creating a fresh dir at the same path
+    # still marks the old handle as deleted/moved rather than silently watching the moved dir.
+    replaced = os.path.join(base, "replaced")
+    backup = os.path.join(base, "replaced_bak")
+    os.mkdir(replaced)
+    handle2 = _get_directory_handle(replaced)
+    try:
+        initial_nt2 = _get_final_path_name(handle2)
+        os.rename(replaced, backup)
+        os.mkdir(replaced)
+        assert _is_observed_path_deleted(handle2, initial_nt2)
+    finally:
+        winapi._close_directory_handle(handle2)  # noqa: SLF001
+
+
+def test_path_deleted_errors() -> None:
+    """Verify ``_is_observed_path_deleted`` error handling and long-path buffer retry."""
+    with patch("watchdog.observers.winapi._get_final_path_name", side_effect=ctypes.WinError(2)):
+        assert _is_observed_path_deleted(ctypes.c_void_p(), r"\Device\HarddiskVolume1\dir")
+    # ERROR_NETNAME_DELETED (64) is a network/SMB disconnect, not a confirmed deletion.
+    with patch("watchdog.observers.winapi._get_final_path_name", side_effect=ctypes.WinError(64)):
+        assert not _is_observed_path_deleted(ctypes.c_void_p(), r"\Device\HarddiskVolume1\dir")
+
+    # Verify _get_final_path_name() retries with a larger buffer when the path exceeds PATH_BUFFER_SIZE.
+    long_path = r"\Device\HarddiskVolume1" + (r"\segment" * 300)
+    calls: list[int] = []
+
+    def fake_final_path(handle: object, buff: ctypes.Array[ctypes.c_wchar], buf_size: int, flags: int) -> int:
+        calls.append(buf_size)
+        if buf_size <= len(long_path):
+            return len(long_path) + 1
+        buff.value = long_path
+        return len(long_path)
+
+    with patch("watchdog.observers.winapi.GetFinalPathNameByHandleW", side_effect=fake_final_path):
+        assert _get_final_path_name(ctypes.c_void_p()) == long_path
+    assert len(calls) == 2
+    assert calls[1] > calls[0]
+
+
+def test_run_inner_errors() -> None:
+    """Verify ``_run_inner`` stop-race handling, real-error propagation, and root deletion."""
+    watched = os.path.join(mkdtemp(), "watched")
+    os.mkdir(watched)
+    reader = DirectoryChangeReader(watched, recursive=True)
+    reader._extended = False  # noqa: SLF001
+    event_buffer = ctypes.create_string_buffer(1024)
+    nbytes = DWORD()
+
+    # WinError(0) is only suppressed when stop() has been requested.
+    with (
+        patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(0)),
+        pytest.raises(OSError, match="WinError 0"),
+    ):
+        reader._run_inner(ctypes.c_void_p(), event_buffer, nbytes)  # noqa: SLF001
+
+    reader._should_stop = True  # noqa: SLF001
+    with patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(0)):
+        reader._run_inner(ctypes.c_void_p(), event_buffer, nbytes)  # noqa: SLF001
+    reader._should_stop = False  # noqa: SLF001
+
+    handle = _get_directory_handle(watched)
+    try:
+        reader._observed_nt_path = _get_final_path_name(handle)  # noqa: SLF001
+        with (
+            patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(5)),
+            pytest.raises(OSError, match="WinError 5"),
+        ):
+            reader._run_inner(handle, event_buffer, nbytes)  # noqa: SLF001
+
+        # Deleting the root directory causes _run_inner() to stop and emit FILE_ACTION_DELETED_SELF.
+        os.rmdir(watched)
+        with patch("watchdog.observers.winapi.ReadDirectoryChangesW", side_effect=ctypes.WinError(5)):
+            reader._run_inner(handle, event_buffer, nbytes)  # noqa: SLF001
+        assert reader._should_stop  # noqa: SLF001
+        assert reader.get_events(0) == [WinAPINativeEvent(FILE_ACTION_DELETED_SELF, ".")]
+    finally:
+        winapi._close_directory_handle(handle)  # noqa: SLF001

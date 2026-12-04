@@ -148,7 +148,7 @@ jobs:
       python: ${{ matrix.python }}
       test_args: ${{ needs.changes.outputs.test_args }}
 
-  # Windows test matrix: CPython only (skips PyPy)
+  # Windows test matrix: CPython + PyPy
   windows:
     name: 🪟 Windows
     needs: changes
@@ -158,9 +158,6 @@ jobs:
       matrix:
         # Minimal version on master push; full matrix on pull requests
         python: ${{ github.event_name == 'push' && fromJSON(needs.changes.outputs.python_master_windows) || fromJSON(needs.changes.outputs.python) }}
-        exclude:
-          - python: "pypy-3.11"
-          - python: "pypy-3.12"
     uses: ./.github/workflows/test-runner.yml
     with:
       runs-on: windows-latest

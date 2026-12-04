@@ -20,6 +20,7 @@ import threading
 import time
 import weakref
 from os import mkdir, rmdir
+from queue import Empty
 from random import random
 from threading import Thread
 from time import sleep
@@ -28,7 +29,13 @@ from unittest.mock import Mock, patch
 
 import _watchdog_fsevents as _fsevents  # type: ignore[import-not-found]
 
-from watchdog.events import FileSystemEvent, FileSystemEventHandler, PatternMatchingEventHandler
+from watchdog.events import (
+    EventsLostEvent,
+    FileCreatedEvent,
+    FileSystemEvent,
+    FileSystemEventHandler,
+    PatternMatchingEventHandler,
+)
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver, EventQueue, ObservedWatch
 from watchdog.observers.fsevents import DEFAULT_FSEVENTS_LATENCY, FSEventsEmitter, FSEventsObserver
@@ -791,3 +798,181 @@ def test_fsevents_negative_latency_is_rejected(p: P, latency: float) -> None:
     observer = FSEventsObserver(latency=latency)
     with pytest.raises(ValueError, match=error):
         observer.schedule(FileSystemEventHandler(), p(""), recursive=True)
+
+
+@pytest.mark.parametrize(
+    ("flag", "name"),
+    [
+        (0x00000001, "must_scan_subdirs"),
+        (0x00000002, "user_dropped"),
+        (0x00000004, "kernel_dropped"),
+        (0x00000008, "event_ids_wrapped"),
+    ],
+)
+@pytest.mark.parametrize("recursive", [False, True])
+def test_events_lost_flags(
+    p: P,
+    caplog: pytest.LogCaptureFixture,
+    flag: int,
+    name: str,
+    *,
+    recursive: bool,
+) -> None:
+    watch = ObservedWatch(p(""), recursive=recursive)
+    event_queue = EventQueue()
+    emitter = FSEventsEmitter(event_queue, watch)
+    native = _fsevents.NativeEvent(p("sub"), None, flag, 1)
+
+    with caplog.at_level(logging.WARNING, logger="fsevents"):
+        emitter.queue_events(0, [native])
+
+    event, queued_watch = event_queue.get_nowait()
+    event_queue.task_done()
+    assert queued_watch == watch
+    assert event == EventsLostEvent(p(""), is_directory=True)
+    assert event_queue.empty()
+    assert emitter._fs_view == set()  # noqa: SLF001
+    assert name in caplog.text
+
+
+def test_events_lost_batch_and_file_watch(p: P) -> None:
+    # Multiple dropped markers in one batch emit one EventsLostEvent while keeping normal events.
+    watch = ObservedWatch(p(""), recursive=True)
+    event_queue = EventQueue()
+    emitter = FSEventsEmitter(event_queue, watch)
+    file_path = p("created.txt")
+    touch(file_path)
+    inode = os.stat(file_path).st_ino
+    batch = [
+        _fsevents.NativeEvent(p("a"), None, 0x00000001 | 0x00000002, 1),
+        _fsevents.NativeEvent(p("b"), None, 0x00000001 | 0x00000004, 2),
+        _fsevents.NativeEvent(file_path, inode, 0x00000100 | 0x00010000, 3),
+    ]
+    emitter.queue_events(0, batch)
+
+    emitted: list[FileSystemEvent] = []
+    while not event_queue.empty():
+        ev, _ = event_queue.get_nowait()
+        event_queue.task_done()
+        emitted.append(ev)
+
+    lost = [ev for ev in emitted if isinstance(ev, EventsLostEvent)]
+    assert lost == [EventsLostEvent(p(""), is_directory=True)]
+    assert any(isinstance(ev, FileCreatedEvent) and ev.src_path == file_path for ev in emitted)
+
+    # Single-file watch reports resolved_path with is_directory=False, and mixed
+    # item + loss flags on one NativeEvent skip unreliable item-level processing.
+    file_watch = ObservedWatch(file_path, recursive=False)
+    file_queue = EventQueue()
+    file_emitter = FSEventsEmitter(file_queue, file_watch)
+    file_emitter.queue_events(0, [_fsevents.NativeEvent(file_path, inode, 0x00000002 | 0x00000100 | 0x00010000, 4)])
+    ev, _ = file_queue.get_nowait()
+    file_queue.task_done()
+    assert ev == EventsLostEvent(file_watch.resolved_path, is_directory=False)
+    assert file_queue.empty()
+    assert file_emitter._fs_view == set()  # noqa: SLF001
+
+
+def test_fsevents_flush(p: P) -> None:
+    """Stream.flush() / FSEventsEmitter.flush() is safe across lifecycle states and bypasses latency."""
+    event_queue: EventQueue = EventQueue()
+    watch = ObservedWatch(p(""), recursive=True)
+    emitter = FSEventsEmitter(event_queue, watch, latency=10.0)
+    # Does nothing before start.
+    emitter.flush()
+    emitter.start()
+    try:
+        # First write exits NoDefer idle state.
+        touch(p("init.txt"))
+        sleep(0.05)
+        emitter.flush()
+        while not event_queue.empty():
+            event_queue.get_nowait()
+            event_queue.task_done()
+
+        # Second write falls inside the 10s latency window; flush() forces early delivery.
+        touch(p("flushed.txt"))
+        sleep(0.05)
+        t0 = time.monotonic()
+        emitter.flush()
+        deadline = time.monotonic() + 2.0
+        found = False
+        while time.monotonic() < deadline and not found:
+            try:
+                ev, _ = event_queue.get(timeout=0.05)
+            except Empty:
+                continue
+            event_queue.task_done()
+            if str(ev.src_path).endswith("flushed.txt"):
+                found = True
+        assert found
+        assert (time.monotonic() - t0) < 5.0
+    finally:
+        emitter.stop()
+        emitter.join(timeout=5)
+    # Does nothing after stop.
+    emitter.flush()
+
+
+def test_fsevents_flush_concurrent_with_stop_and_callback(p: P) -> None:
+    """Concurrent flush() + stop() calls and self-thread flush() from callbacks never deadlock."""
+    # 1. Self-thread flush() inside the C stream callback must return immediately without deadlocking.
+    callback_ran = threading.Event()
+    started = threading.Event()
+    stream = _fsevents.Stream([p("")], latency=0.01)
+
+    def cb(*_args: object) -> None:
+        stream.flush()
+        callback_ran.set()
+
+    thread = Thread(target=stream.run, args=(cb, started.set))
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        touch(p("cb_trigger.txt"))
+        assert callback_ran.wait(timeout=5)
+    finally:
+        stream.stop()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    # 2. Deterministically block the run-loop callback while flush() is in flight,
+    # then call stop() before releasing the callback. Both flush and runner must exit cleanly.
+    callback_entered = threading.Event()
+    release_callback = threading.Event()
+    s = _fsevents.Stream([p("")], latency=0.01)
+    s_started = threading.Event()
+
+    def blocking_cb(*_args: object) -> None:
+        callback_entered.set()
+        release_callback.wait(timeout=5)
+
+    runner = Thread(target=s.run, args=(blocking_cb, s_started.set))
+    runner.start()
+    try:
+        assert s_started.wait(timeout=5)
+        touch(p("block_trigger.txt"))
+        assert callback_entered.wait(timeout=5)
+
+        barrier = threading.Barrier(4)
+
+        def run_flush() -> None:
+            barrier.wait(timeout=5)
+            s.flush()
+
+        flushers = [Thread(target=run_flush) for _ in range(3)]
+        for t in flushers:
+            t.start()
+        # Synchronize all 3 flushers and stop() at the barrier while the callback is blocked.
+        barrier.wait(timeout=5)
+        s.stop()
+        release_callback.set()
+        for t in flushers:
+            t.join(timeout=5)
+            assert not t.is_alive()
+        runner.join(timeout=5)
+        assert not runner.is_alive()
+    finally:
+        release_callback.set()
+        s.stop()
+        runner.join(timeout=5)

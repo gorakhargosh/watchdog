@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import queue
+import struct
 import threading
 import time
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID, LPWSTR
@@ -47,6 +48,9 @@ FILE_SHARE_WRITE = 0x02
 FILE_SHARE_DELETE = 0x04
 OPEN_EXISTING = 3
 
+# File attribute constants (used with FILE_NOTIFY_EXTENDED_INFORMATION.FileAttributes).
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+
 VOLUME_NAME_NT = 0x02
 
 # File action constants.
@@ -73,6 +77,8 @@ WAIT_TIMEOUT = 0x00000102
 
 # Error codes
 ERROR_INVALID_FUNCTION = 1
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
 ERROR_NOT_SUPPORTED = 50
 ERROR_OPERATION_ABORTED = 995
 ERROR_ELEMENT_NOT_FOUND = 1168
@@ -107,6 +113,18 @@ def _errcheck_dword(value: Any | None, func: Any, args: Any) -> Any:
     if value == 0xFFFFFFFF:
         raise ctypes.WinError()  # type: ignore[attr-defined]
     return args
+
+
+def _errcheck_final_path_length(value: Any | None, func: Any, args: Any) -> Any:
+    """Validate ``GetFinalPathNameByHandleW`` return value and return the TCHAR length.
+
+    ``GetFinalPathNameByHandleW`` returns ``0`` on failure (unlike
+    ``WaitForSingleObjectEx``, which returns ``0xFFFFFFFF``) and returns the
+    written or required buffer length on success.
+    """
+    if not value:
+        raise ctypes.WinError()  # type: ignore[attr-defined]
+    return int(value)
 
 
 kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
@@ -232,7 +250,7 @@ PostQueuedCompletionStatus.argtypes = (
 
 GetFinalPathNameByHandleW = kernel32.GetFinalPathNameByHandleW
 GetFinalPathNameByHandleW.restype = DWORD
-GetFinalPathNameByHandleW.errcheck = _errcheck_dword
+GetFinalPathNameByHandleW.errcheck = _errcheck_final_path_length
 GetFinalPathNameByHandleW.argtypes = (
     HANDLE,  # hFile
     LPWSTR,  # lpszFilePath
@@ -338,6 +356,13 @@ BUFFER_SIZE = 64000
 PATH_BUFFER_SIZE = 2048
 
 
+# Precompiled little-endian header layouts matching FileNotifyInformation (12 bytes)
+# and FileNotifyExtendedInformation (84 bytes) for offset-based O(N) buffer parsing
+# without repeated suffix slicing.
+_FNI_HEADER = struct.Struct("<III")
+_FNEI_HEADER = struct.Struct("<IIqqqqqqIIqqI")
+
+
 def _parse_event_buffer(read_buffer: bytes) -> list[tuple[int, str]]:
     """Parse a buffer of ``FILE_NOTIFY_INFORMATION`` structures.
 
@@ -347,58 +372,119 @@ def _parse_event_buffer(read_buffer: bytes) -> list[tuple[int, str]]:
         A list of ``(action, filename)`` tuples.
     """
     n_bytes = len(read_buffer)
-    results = []
-    while n_bytes > 0:
-        fni = ctypes.cast(read_buffer, LPFNI)[0]  # type: ignore[arg-type]
-        ptr = ctypes.addressof(fni) + FileNotifyInformation.FileName.offset
-        filename = ctypes.string_at(ptr, fni.FileNameLength)
+    offset = 0
+    results: list[tuple[int, str]] = []
+    while offset < n_bytes:
+        num_to_skip, action, filename_length = _FNI_HEADER.unpack_from(read_buffer, offset)
+        name_start = offset + _FNI_HEADER.size
         # ReadDirectoryChangesW writes UTF-16LE without a byte-order mark, so the
         # "utf-16" codec would eat a leading U+FEFF and let a leading U+FFFE flip
         # the byte order of the rest of the name.
-        results.append((fni.Action, filename.decode("utf-16-le")))
-        num_to_skip = fni.NextEntryOffset
+        filename = read_buffer[name_start : name_start + filename_length].decode("utf-16-le")
+        results.append((action, filename))
         if num_to_skip <= 0:
             break
-        read_buffer = read_buffer[num_to_skip:]
-        n_bytes -= num_to_skip  # num_to_skip is long. n_bytes should be long too.
+        offset += num_to_skip
     return results
 
 
-def _parse_extended_event_buffer(read_buffer: bytes) -> list[tuple[int, str, bool]]:
+def _parse_extended_event_buffer(read_buffer: bytes) -> list[WinAPINativeEvent]:
     """Parse a buffer of ``FILE_NOTIFY_EXTENDED_INFORMATION`` structures.
+
+    Returns :class:`WinAPINativeEvent` instances directly so additional extended
+    fields can be added without breaking positional tuple unpacking.
+
+    ``FileAttributes`` is populated by ``ReadDirectoryChangesExW`` (Windows 10
+    version 1709+ / Windows Server 2019+ on NTFS). When ``FileAttributes`` is
+    ``0``, ``is_directory`` is left as ``None`` so callers fall back to
+    ``os.path.isdir()``.
 
     :param read_buffer:
         The raw byte buffer returned by ``ReadDirectoryChangesExW``.
     :returns:
-        A list of ``(action, filename, is_attrib)`` tuples, where ``is_attrib``
-        is ``True`` when the record indicates a metadata/attribute modification
-        (i.e. ``FILE_ACTION_MODIFIED`` where ``LastChangeTime`` is greater than
-        ``LastModificationTime``), distinguishing metadata modifications from
-        content writes.
+        A list of :class:`WinAPINativeEvent` instances.
     """
     n_bytes = len(read_buffer)
-    results = []
-    while n_bytes > 0:
-        fnei = ctypes.cast(read_buffer, LPFNEI)[0]  # type: ignore[arg-type]
-        ptr = ctypes.addressof(fnei) + FileNotifyExtendedInformation.FileName.offset
-        filename = ctypes.string_at(ptr, fnei.FileNameLength)
-        is_attrib = fnei.Action == FILE_ACTION_MODIFIED and fnei.LastChangeTime > fnei.LastModificationTime
-        results.append((fnei.Action, filename.decode("utf-16-le"), is_attrib))
-        num_to_skip = fnei.NextEntryOffset
+    offset = 0
+    results: list[WinAPINativeEvent] = []
+    while offset < n_bytes:
+        (
+            num_to_skip,
+            action,
+            _creation_time,
+            last_modification_time,
+            last_change_time,
+            _last_access_time,
+            _allocated_length,
+            _file_size,
+            file_attributes,
+            _reparse_point_tag,
+            _file_id,
+            _parent_file_id,
+            filename_length,
+        ) = _FNEI_HEADER.unpack_from(read_buffer, offset)
+        name_start = offset + _FNEI_HEADER.size
+        filename = read_buffer[name_start : name_start + filename_length].decode("utf-16-le")
+        is_attrib = action == FILE_ACTION_MODIFIED and last_change_time > last_modification_time
+        # ReadDirectoryChangesExW (Windows 10 1709+ / Server 2019+ on NTFS) sets
+        # at least one attribute bit for real files/directories. A zero FileAttributes
+        # value indicates unavailable metadata (e.g. synthetic records or drivers that
+        # leave attributes unset), so keep is_directory=None to trigger os.path.isdir() fallback.
+        is_directory = bool(file_attributes & FILE_ATTRIBUTE_DIRECTORY) if file_attributes else None
+        results.append(WinAPINativeEvent(action, filename, is_attrib=is_attrib, is_directory=is_directory))
         if num_to_skip <= 0:
             break
-        read_buffer = read_buffer[num_to_skip:]
-        n_bytes -= num_to_skip
+        offset += num_to_skip
     return results
 
 
+def _get_final_path_name(handle: HANDLE) -> str:
+    """Return the NT device path for ``handle`` via ``GetFinalPathNameByHandleW``.
+
+    Uses ``VOLUME_NAME_NT`` so both the initial baseline and later error-path
+    checks stay in the same canonical namespace regardless of relative paths,
+    drive-letter mappings, or casing.
+
+    :param handle:
+        An open Win32 directory handle.
+    :returns:
+        The NT device path string (e.g. ``\\Device\\HarddiskVolume3\\...``).
+    """
+    buf_size = PATH_BUFFER_SIZE
+    while True:
+        buff = ctypes.create_unicode_buffer(buf_size)
+        length = GetFinalPathNameByHandleW(handle, buff, buf_size, VOLUME_NAME_NT)
+        if length < buf_size:
+            return buff.value
+        # Buffer was too small (or path grew between calls); retry with exact size + NUL.
+        buf_size = length + 1
+
+
 def _is_observed_path_deleted(handle: HANDLE, path: str) -> bool:
+    """Return ``True`` if the directory referred to by ``handle`` was deleted or moved.
+
+    ``path`` must be the initial NT device path returned by
+    :func:`_get_final_path_name` when ``handle`` was opened (``VOLUME_NAME_NT``).
+    Comparing two ``VOLUME_NAME_NT`` paths avoids the Win32-vs-NT namespace mismatch
+    (#1154) and detects hard deletions, renames, Recycle Bin moves, and atomic
+    directory replacements without sleeping or polling.
+
+    OS errors other than ``ERROR_FILE_NOT_FOUND`` / ``ERROR_PATH_NOT_FOUND`` (for
+    example SMB/network disconnects) return ``False`` so the caller re-raises the
+    underlying error instead of emitting a false ``DirDeletedEvent``.
+    """
     # Comparison of observed path and actual path, returned by
     # GetFinalPathNameByHandleW. If directory moved to the trash bin, or
     # deleted, actual path will not be equal to observed path.
-    buff = ctypes.create_unicode_buffer(PATH_BUFFER_SIZE)
-    GetFinalPathNameByHandleW(handle, buff, PATH_BUFFER_SIZE, VOLUME_NAME_NT)
-    return buff.value != path
+    try:
+        actual_path = _get_final_path_name(handle)
+    except OSError as e:
+        # Only treat explicit missing-path errors as deletion; network/SMB errors
+        # (e.g. ERROR_NETNAME_DELETED) must return False so the real OSError propagates.
+        return getattr(e, "winerror", None) in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND)
+    # Any path inequality (including moves to $Recycle.Bin, renames, or atomic
+    # directory replacements) means the handle no longer points at the watched path.
+    return actual_path != path
 
 
 def _generate_observed_path_deleted_event(*, extended: bool = False) -> bytes:
@@ -513,7 +599,7 @@ def _close_directory_handle(handle: HANDLE) -> None:
         CloseHandle(handle)
 
 
-@dataclass(unsafe_hash=True)
+@dataclass(slots=True, unsafe_hash=True)
 class WinAPINativeEvent:
     """Represents a native event emitted by the Windows directory change API.
 
@@ -521,11 +607,16 @@ class WinAPINativeEvent:
     :param src_path: The relative source path of the affected file or directory.
     :param is_attrib: Indicates whether the event is an attribute/metadata change
                       rather than a content modification.
+    :param is_directory: Whether the affected path is a directory, populated from
+                         ``FILE_NOTIFY_EXTENDED_INFORMATION.FileAttributes`` when
+                         available (Windows 10 1709+ / Server 2019+ on NTFS),
+                         or ``None`` when unknown.
     """
 
     action: int
     src_path: str
     is_attrib: bool = False
+    is_directory: bool | None = None
 
     @property
     def is_added(self) -> bool:
@@ -601,8 +692,11 @@ class DirectoryChangeReader:
         self._notify_filter = _require_notify_filter(notify_filter)
         self._reader_thread: threading.Thread | None = None
         self._handle: HANDLE | None = None
+        self._observed_nt_path: str | None = None
         self._should_stop = False
-        self._buf_queue: queue.Queue = queue.Queue()
+        # SimpleQueue avoids unnecessary task tracking and condition-variable overhead
+        # for this unbounded producer-consumer queue.
+        self._buf_queue: queue.SimpleQueue[tuple[bytes, bool]] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._extended = ReadDirectoryChangesExW is not None
 
@@ -667,9 +761,16 @@ class DirectoryChangeReader:
                 else event_buffer.raw[: nbytes.value]
             )
         except OSError as e:
-            if e.winerror == ERROR_OPERATION_ABORTED:  # type: ignore[attr-defined]
+            winerror = getattr(e, "winerror", None)
+            if winerror == ERROR_OPERATION_ABORTED:
+                # Normal I/O cancellation triggered by stop() via CancelIoEx.
                 return
-            if _is_observed_path_deleted(handle, self._path):
+            if winerror == 0 and self._should_stop:
+                # CancelIoEx during stop() can cause ReadDirectoryChangesW to fail
+                # with GetLastError() == 0; only suppress it while stopping.
+                return
+            observed_path = self._observed_nt_path
+            if observed_path is not None and _is_observed_path_deleted(handle, observed_path):
                 # Handle the case when the root path is deleted
                 with self._lock:
                     # Additional calls to ReadDirectoryChangesW() will fail so stop.
@@ -684,6 +785,14 @@ class DirectoryChangeReader:
         with self._lock:
             assert self._handle is None
             handle = self._handle = _get_directory_handle(self._path)
+        try:
+            # Capture the initial NT device path in the same VOLUME_NAME_NT namespace
+            # used by _is_observed_path_deleted() so later comparisons match (#1154).
+            self._observed_nt_path = _get_final_path_name(handle)
+        except OSError:
+            # If the underlying filesystem driver does not support GetFinalPathNameByHandleW,
+            # leave _observed_nt_path unset so read errors propagate rather than faking deletion.
+            self._observed_nt_path = None
         # To improve performance and reduce the window in which events can be
         # missed, we re-use these for each call to _run_inner().
         event_buffer = ctypes.create_string_buffer(BUFFER_SIZE)
@@ -722,16 +831,21 @@ class DirectoryChangeReader:
             if reader_thread is None:
                 return  # never started
             self._reader_thread = None
-            if self._handle is not None:
-                # Note that we don't close the handle here but let the reader
-                # thread do that.  The _should_stop flag will tell it to exit the
-                # _run loop, cleanup and exit.  Since it might be blocked inside
-                # ReadDirectoryChangesW, we call CancelIoEx to wake it. This
-                # cancel call is done while holding self._lock so that the run
-                # thread cannot race with us and close the handle before we
-                # make this call.
-                _cancel_handle_io(self._handle)
-        reader_thread.join()
+        # Re-issue CancelIoEx until the reader exits so a stop() landing
+        # between _run()'s while-check and ReadDirectoryChangesW() cannot
+        # miss cancelling the newly issued read and deadlock join().
+        while reader_thread.is_alive():
+            with self._lock:
+                if self._handle is not None:
+                    # Note that we don't close the handle here but let the reader
+                    # thread do that.  The _should_stop flag will tell it to exit the
+                    # _run loop, cleanup and exit.  Since it might be blocked inside
+                    # ReadDirectoryChangesW, we call CancelIoEx to wake it. This
+                    # cancel call is done while holding self._lock so that the run
+                    # thread cannot race with us and close the handle before we
+                    # make this call.
+                    _cancel_handle_io(self._handle)
+            reader_thread.join(timeout=0.05)
 
     def get_events(self, timeout: Seconds) -> list[WinAPINativeEvent]:
         events: list[WinAPINativeEvent] = []
@@ -752,9 +866,8 @@ class DirectoryChangeReader:
             if not buf:
                 continue
             if is_extended:
-                for action, src_path, is_attrib in _parse_extended_event_buffer(buf):
-                    events.append(WinAPINativeEvent(action, src_path, is_attrib=is_attrib))
+                events.extend(_parse_extended_event_buffer(buf))
             else:
                 for action, src_path in _parse_event_buffer(buf):
-                    events.append(WinAPINativeEvent(action, src_path, is_attrib=False))
+                    events.append(WinAPINativeEvent(action, src_path, is_attrib=False, is_directory=None))
         return _drop_case_only_rename_deletions(events)
