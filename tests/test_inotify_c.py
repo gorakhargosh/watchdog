@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -489,6 +490,21 @@ def test_add_callback_warn_on_duplicate(tmp_path: Path) -> None:
     )
     with pytest.warns(RuntimeWarning, match=error):
         inotify_fd.add_callback(*args)
+
+
+def test_add_callback_exist_ok_keeps_same_callback_silently(tmp_path: Path) -> None:
+    path = os.fsencode(tmp_path)
+    inotify_fd = InotifyFD()
+    callback = Callback()
+    wd = inotify_fd.add_callback(path, InotifyConstants.IN_ACCESS, callback, CallbackId(1))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert inotify_fd.add_callback(path, InotifyConstants.IN_ACCESS, callback, CallbackId(1), exist_ok=True) == wd
+
+    # A different callback under the same id is still reported
+    with pytest.warns(RuntimeWarning, match="already exists"):
+        inotify_fd.add_callback(path, InotifyConstants.IN_ACCESS, Callback(), CallbackId(1), exist_ok=True)
 
 
 def test_raw_queue_fifo() -> None:

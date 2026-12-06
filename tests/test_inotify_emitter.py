@@ -989,3 +989,36 @@ def test_paired_move_preserved_when_source_dir_moved_out(
         inotify_fd.stop()
         inotify_fd.join(timeout=5)
         assert not inotify_fd.is_alive()
+
+
+def test_move_into_new_directory_preserves_watches(
+    p: P,
+    start_watching: StartWatching,
+    event_queue: TestEventQueue,
+) -> None:
+    mkdir(p("watched"))
+    mkdir(p("watched", "old_parent"))
+    mkdir(p("watched", "old_parent", "sub"))
+    mkdir(p("watched", "old_parent", "sub", "nested"))
+    mkfile(p("watched", "old_parent", "sub", "nested", "file.txt"))
+
+    start_watching(path=p("watched"))
+
+    # Move a watched directory into a directory created just before, so the move
+    # happens before the new parent is watched and no IN_MOVED_TO is reported.
+    mkdir(p("watched", "new_parent"))
+    mv(p("watched", "old_parent", "sub"), p("watched", "new_parent", "sub"))
+
+    settled = p("watched", "_settled")
+    mkfile(settled)
+    _wait_until_sentinel(event_queue, settled)
+    _drain_event_queue(event_queue)
+
+    target_file = p("watched", "new_parent", "sub", "nested", "file.txt")
+    with open(target_file, "ab") as f:
+        f.write(b"modified inside")
+    sentinel = p("watched", "_sentinel")
+    mkfile(sentinel)
+
+    collected = _wait_until_sentinel(event_queue, sentinel)
+    assert any(isinstance(e, FileModifiedEvent) and e.src_path == target_file for e in collected)

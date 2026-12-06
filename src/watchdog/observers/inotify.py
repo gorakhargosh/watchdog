@@ -472,7 +472,14 @@ class InotifyWatchGroup(WatchCallback):
         if (existing := self._tree.find_node_by_path(path)) is not None and existing.wd != _INVALID_WD:
             return
         try:
-            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id)
+            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id, exist_ok=True)
+            if (other := self._tree.nodes_by_wd.get(wd)) is not None and other is not existing:
+                other_path = self._tree.path_of_node(other)
+                if other_path is not None and not os.path.lexists(other_path) and self._move_watches(other_path, path):
+                    # The directory was moved here before this parent was watched, so no
+                    # IN_MOVED_TO will arrive for it. Re-parent its existing watch now;
+                    # otherwise the unpaired IN_MOVED_FROM later removes that shared watch.
+                    return
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
