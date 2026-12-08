@@ -376,6 +376,13 @@ class FSEventsEmitter(EventEmitter):
         except Exception:
             logger.exception("Unhandled exception in fsevents callback")
 
+    def flush(self) -> None:
+        """Flush buffered FSEvents without waiting for the stream latency window."""
+        # Skip flushing from the run-loop thread itself to avoid re-entering the callback.
+        if threading.current_thread() is self:
+            return
+        self._stream.flush()
+
     def start(self) -> None:
         super().start()
         self._stream_started.wait()
@@ -391,12 +398,15 @@ class FSEventsEmitter(EventEmitter):
         try:
             self._stream.run(self.events_callback, self._stream_started.set)
         except BaseException as error:
-            if isinstance(error, Exception):
+            if not self._stream_started.is_set():
+                # Startup failures are raised synchronously by start(); do not also
+                # route them as asynchronous post-start exits through _notify_exit().
+                self._startup_error = error
+                if isinstance(error, Exception):
+                    self._exception = error
+            elif isinstance(error, Exception):
                 exit_error = error
                 self._exception = error
-            if not self._stream_started.is_set():
-                self._startup_error = error
-            elif isinstance(error, Exception):
                 logger.exception("Unhandled exception in FSEventsEmitter")
             else:
                 raise
