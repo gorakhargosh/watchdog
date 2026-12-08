@@ -17,10 +17,12 @@ import queue
 import struct
 import threading
 import time
-from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID, LPWSTR
+from ctypes.wintypes import BOOL, BOOLEAN, DWORD, HANDLE, LARGE_INTEGER, LPCWSTR, LPVOID, LPWSTR
 from dataclasses import dataclass
 from functools import reduce
 from typing import TYPE_CHECKING
+
+from watchdog.utils.flush import wake_queued_flushes
 
 if TYPE_CHECKING:
     from typing import Any
@@ -52,6 +54,7 @@ OPEN_EXISTING = 3
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 
 VOLUME_NAME_NT = 0x02
+FILE_STANDARD_INFO = 1
 
 # File action constants.
 FILE_ACTION_CREATED = 1
@@ -74,6 +77,7 @@ WAIT_ABANDONED = 0x00000080
 WAIT_IO_COMPLETION = 0x000000C0
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
+INFINITE = 0xFFFFFFFF
 
 # Error codes
 ERROR_INVALID_FUNCTION = 1
@@ -81,16 +85,32 @@ ERROR_FILE_NOT_FOUND = 2
 ERROR_PATH_NOT_FOUND = 3
 ERROR_NOT_SUPPORTED = 50
 ERROR_OPERATION_ABORTED = 995
+ERROR_IO_INCOMPLETE = 996
+ERROR_IO_PENDING = 997
 ERROR_ELEMENT_NOT_FOUND = 1168
 
 
+class _OverlappedOffset(ctypes.Structure):
+    _fields_ = (
+        ("Offset", DWORD),
+        ("OffsetHigh", DWORD),
+    )
+
+
+class _OverlappedUnion(ctypes.Union):
+    _anonymous_ = ("_offset",)
+    _fields_ = (
+        ("_offset", _OverlappedOffset),
+        ("Pointer", LPVOID),
+    )
+
+
 class OVERLAPPED(ctypes.Structure):
+    _anonymous_ = ("_u",)
     _fields_ = (
         ("Internal", LPVOID),
         ("InternalHigh", LPVOID),
-        ("Offset", DWORD),
-        ("OffsetHigh", DWORD),
-        ("Pointer", LPVOID),
+        ("_u", _OverlappedUnion),
         ("hEvent", HANDLE),
     )
 
@@ -207,6 +227,31 @@ SetEvent.restype = BOOL
 SetEvent.errcheck = _errcheck_bool
 SetEvent.argtypes = (HANDLE,)  # hEvent
 
+ResetEvent = kernel32.ResetEvent
+ResetEvent.restype = BOOL
+ResetEvent.errcheck = _errcheck_bool
+ResetEvent.argtypes = (HANDLE,)  # hEvent
+
+WaitForMultipleObjects = kernel32.WaitForMultipleObjects
+WaitForMultipleObjects.restype = DWORD
+WaitForMultipleObjects.errcheck = _errcheck_dword
+WaitForMultipleObjects.argtypes = (
+    DWORD,  # nCount
+    ctypes.POINTER(HANDLE),  # lpHandles
+    BOOL,  # bWaitAll
+    DWORD,  # dwMilliseconds
+)
+
+GetOverlappedResult = kernel32.GetOverlappedResult
+GetOverlappedResult.restype = BOOL
+GetOverlappedResult.errcheck = _errcheck_bool
+GetOverlappedResult.argtypes = (
+    HANDLE,  # hFile
+    ctypes.POINTER(OVERLAPPED),  # lpOverlapped
+    ctypes.POINTER(DWORD),  # lpNumberOfBytesTransferred
+    BOOL,  # bWait
+)
+
 WaitForSingleObjectEx = kernel32.WaitForSingleObjectEx
 WaitForSingleObjectEx.restype = DWORD
 WaitForSingleObjectEx.errcheck = _errcheck_dword
@@ -258,6 +303,26 @@ GetFinalPathNameByHandleW.argtypes = (
     DWORD,  # DWORD
 )
 
+GetFileInformationByHandleEx = kernel32.GetFileInformationByHandleEx
+GetFileInformationByHandleEx.restype = BOOL
+GetFileInformationByHandleEx.errcheck = _errcheck_bool
+GetFileInformationByHandleEx.argtypes = (
+    HANDLE,  # hFile
+    DWORD,  # FileInformationClass
+    LPVOID,  # lpFileInformation
+    DWORD,  # dwBufferSize
+)
+
+
+class _FileStandardInfo(ctypes.Structure):
+    _fields_ = (
+        ("AllocationSize", LARGE_INTEGER),
+        ("EndOfFile", LARGE_INTEGER),
+        ("NumberOfLinks", DWORD),
+        ("DeletePending", BOOLEAN),
+        ("Directory", BOOLEAN),
+    )
+
 
 class FileNotifyInformation(ctypes.Structure):
     _fields_ = (
@@ -301,7 +366,7 @@ LPFNEI = ctypes.POINTER(FileNotifyExtendedInformation)
 
 # We don't need to recalculate these flags every time a call is made to
 # the win32 API functions.
-WATCHDOG_FILE_FLAGS = FILE_FLAG_BACKUP_SEMANTICS
+WATCHDOG_FILE_FLAGS = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED
 WATCHDOG_FILE_SHARE_FLAGS = reduce(
     lambda x, y: x | y,
     [
@@ -460,19 +525,32 @@ def _get_final_path_name(handle: HANDLE) -> str:
         buf_size = length + 1
 
 
+def _is_handle_delete_pending(handle: HANDLE) -> bool:
+    """Return ``True`` when the kernel marks ``handle`` as ``DeletePending``."""
+    info = _FileStandardInfo()
+    try:
+        GetFileInformationByHandleEx(handle, FILE_STANDARD_INFO, ctypes.byref(info), ctypes.sizeof(info))
+    except OSError:
+        return False
+    return bool(info.DeletePending)
+
+
 def _is_observed_path_deleted(handle: HANDLE, path: str) -> bool:
     """Return ``True`` if the directory referred to by ``handle`` was deleted or moved.
 
     ``path`` must be the initial NT device path returned by
     :func:`_get_final_path_name` when ``handle`` was opened (``VOLUME_NAME_NT``).
-    Comparing two ``VOLUME_NAME_NT`` paths avoids the Win32-vs-NT namespace mismatch
-    (#1154) and detects hard deletions, renames, Recycle Bin moves, and atomic
-    directory replacements without sleeping or polling.
+    Checks ``FileStandardInfo.DeletePending`` first (atomically set before
+    ``ReadDirectoryChanges*`` fails with ``ERROR_ACCESS_DENIED`` on hard delete),
+    then compares two ``VOLUME_NAME_NT`` paths to catch renames, Recycle Bin
+    moves, and atomic directory replacements without sleeping or polling.
 
     OS errors other than ``ERROR_FILE_NOT_FOUND`` / ``ERROR_PATH_NOT_FOUND`` (for
     example SMB/network disconnects) return ``False`` so the caller re-raises the
     underlying error instead of emitting a false ``DirDeletedEvent``.
     """
+    if _is_handle_delete_pending(handle):
+        return True
     # Comparison of observed path and actual path, returned by
     # GetFinalPathNameByHandleW. If directory moved to the trash bin, or
     # deleted, actual path will not be equal to observed path.
@@ -697,121 +775,255 @@ class DirectoryChangeReader:
         self._reader_thread: threading.Thread | None = None
         self._handle: HANDLE | None = None
         self._observed_nt_path: str | None = None
+        self._flush_event: HANDLE | None = None
+        self._stop_event: HANDLE | None = None
         self._should_stop = False
         # SimpleQueue avoids unnecessary task tracking and condition-variable overhead
         # for this unbounded producer-consumer queue.
-        self._buf_queue: queue.SimpleQueue[tuple[bytes, bool]] = queue.SimpleQueue()
+        self._buf_queue: queue.SimpleQueue[tuple[bytes, bool] | threading.Event | None] = queue.SimpleQueue()
+        self._pending_flushes: list[threading.Event] = []
         self._lock = threading.Lock()
         self._extended = ReadDirectoryChangesExW is not None
 
-    def _run_inner(self, handle: HANDLE, event_buffer: ctypes.Array[ctypes.c_char], nbytes: DWORD) -> None:
-        # This runs in its own thread and it makes a single call to
-        # ReadDirectoryChangesExW() (if supported) or ReadDirectoryChangesW().
-        # This blocks until at least some events are available (or there is an error).
-        # We will re-use the _event_buffer and so we copy the data into a second buffer
-        # (double-buffering technique) and queue it for another thread to process.
-        # This reduces the time window in which we could miss events.
+    def _call_read_directory_changes(
+        self,
+        handle: HANDLE,
+        event_buffer: ctypes.Array[ctypes.c_char],
+        nbytes: DWORD | None,
+        overlapped: OVERLAPPED | None,
+    ) -> None:
         notify_filter = self._notify_filter
-        try:
-            if self._extended and ReadDirectoryChangesExW is not None:
-                try:
-                    ReadDirectoryChangesExW(
-                        handle,
-                        ctypes.byref(event_buffer),
-                        len(event_buffer),
-                        self._recursive,
-                        notify_filter,
-                        ctypes.byref(nbytes),
-                        None,
-                        None,
-                        READ_DIRECTORY_NOTIFY_EXTENDED_INFORMATION,
-                    )
-                except OSError as e:
-                    # Remote network shares (SMB/CIFS) or non-NTFS volumes may not support
-                    # extended directory notifications and return ERROR_INVALID_FUNCTION (1)
-                    # or ERROR_NOT_SUPPORTED (50). Fall back to ReadDirectoryChangesW.
-                    # Ref: https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-readdirectorychangesw#return-value
-                    if getattr(e, "winerror", None) in (ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED):
-                        self._extended = False
-                        ReadDirectoryChangesW(
-                            handle,
-                            ctypes.byref(event_buffer),
-                            len(event_buffer),
-                            self._recursive,
-                            notify_filter,
-                            ctypes.byref(nbytes),
-                            None,
-                            None,
-                        )
-                    else:
-                        raise
-            else:
-                ReadDirectoryChangesW(
+        # lpBytesReturned is undefined for asynchronous (overlapped) calls;
+        # transferred byte counts are retrieved via GetOverlappedResult().
+        nbytes_ptr = ctypes.byref(nbytes) if nbytes is not None else None
+        ov_ptr = ctypes.byref(overlapped) if overlapped is not None else None
+        if self._extended and ReadDirectoryChangesExW is not None:
+            try:
+                ReadDirectoryChangesExW(
                     handle,
                     ctypes.byref(event_buffer),
                     len(event_buffer),
                     self._recursive,
                     notify_filter,
-                    ctypes.byref(nbytes),
+                    nbytes_ptr,
+                    ov_ptr,
                     None,
-                    None,
+                    READ_DIRECTORY_NOTIFY_EXTENDED_INFORMATION,
                 )
-            # ReadDirectoryChangesW() can succeed while reporting zero bytes
-            # returned: this signals that its buffer overflowed and some file
-            # system events were lost, not that nothing happened.
-            buf = (
-                _generate_overflow_event(extended=self._extended)
-                if nbytes.value == 0
-                else event_buffer.raw[: nbytes.value]
+            except OSError as e:
+                # Remote network shares (SMB/CIFS) or non-NTFS volumes may not support
+                # extended directory notifications and return ERROR_INVALID_FUNCTION (1)
+                # or ERROR_NOT_SUPPORTED (50). Fall back to ReadDirectoryChangesW.
+                # Ref: https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-readdirectorychangesw#return-value
+                if getattr(e, "winerror", None) in (ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED):
+                    self._extended = False
+                    ReadDirectoryChangesW(
+                        handle,
+                        ctypes.byref(event_buffer),
+                        len(event_buffer),
+                        self._recursive,
+                        notify_filter,
+                        nbytes_ptr,
+                        ov_ptr,
+                        None,
+                    )
+                else:
+                    raise
+        else:
+            ReadDirectoryChangesW(
+                handle,
+                ctypes.byref(event_buffer),
+                len(event_buffer),
+                self._recursive,
+                notify_filter,
+                nbytes_ptr,
+                ov_ptr,
+                None,
             )
-        except OSError as e:
-            winerror = getattr(e, "winerror", None)
-            if winerror == ERROR_OPERATION_ABORTED:
-                # Normal I/O cancellation triggered by stop() via CancelIoEx.
-                return
-            if winerror == 0 and self._should_stop:
-                # CancelIoEx during stop() can cause ReadDirectoryChangesW to fail
-                # with GetLastError() == 0; only suppress it while stopping.
-                return
-            observed_path = self._observed_nt_path
-            if observed_path is not None and _is_observed_path_deleted(handle, observed_path):
-                # Handle the case when the root path is deleted
-                with self._lock:
-                    # Additional calls to ReadDirectoryChangesW() will fail so stop.
-                    self._should_stop = True
-                # Create synthetic event for deletion
-                buf = _generate_observed_path_deleted_event(extended=self._extended)
-            else:
-                raise
+
+    def _enqueue_buffer(self, event_buffer: ctypes.Array[ctypes.c_char], nbytes_value: int) -> None:
+        # ReadDirectoryChangesW() can succeed while reporting zero bytes
+        # returned: this signals that its buffer overflowed and some file
+        # system events were lost, not that nothing happened.
+        buf = (
+            _generate_overflow_event(extended=self._extended) if nbytes_value == 0 else event_buffer.raw[:nbytes_value]
+        )
         self._buf_queue.put((buf, self._extended))
 
+    def _handle_read_error(self, handle: HANDLE, error: OSError) -> None:
+        winerror = getattr(error, "winerror", None)
+        if winerror == ERROR_OPERATION_ABORTED:
+            # Normal I/O cancellation triggered by stop() via CancelIoEx.
+            return
+        if winerror == 0 and self._should_stop:
+            # CancelIoEx during stop() can cause ReadDirectoryChangesW to fail
+            # with GetLastError() == 0; only suppress it while stopping.
+            return
+        observed_path = self._observed_nt_path
+        if observed_path is not None and _is_observed_path_deleted(handle, observed_path):
+            # Handle the case when the root path is deleted
+            with self._lock:
+                # Additional calls to ReadDirectoryChangesW() will fail so stop.
+                self._should_stop = True
+            # Create synthetic event for deletion
+            self._buf_queue.put((_generate_observed_path_deleted_event(extended=self._extended), self._extended))
+        else:
+            raise error
+
+    def _run_inner(self, handle: HANDLE, event_buffer: ctypes.Array[ctypes.c_char], nbytes: DWORD) -> None:
+        # Synchronous single-read helper retained for direct unit tests.
+        try:
+            self._call_read_directory_changes(handle, event_buffer, nbytes, overlapped=None)
+        except OSError as e:
+            self._handle_read_error(handle, e)
+            return
+        self._enqueue_buffer(event_buffer, nbytes.value)
+
+    @staticmethod
+    def _reset_overlapped(overlapped: OVERLAPPED, read_event: HANDLE) -> None:
+        overlapped.Internal = None
+        overlapped.InternalHigh = None
+        overlapped.Offset = 0
+        overlapped.OffsetHigh = 0
+        overlapped.hEvent = read_event
+
+    def _issue_read(
+        self,
+        handle: HANDLE,
+        event_buffer: ctypes.Array[ctypes.c_char],
+        overlapped: OVERLAPPED,
+        read_event: HANDLE,
+    ) -> bool:
+        """Arm an overlapped ``ReadDirectoryChanges*`` call; return ``True`` if I/O is pending."""
+        ResetEvent(read_event)
+        self._reset_overlapped(overlapped, read_event)
+        try:
+            self._call_read_directory_changes(handle, event_buffer, nbytes=None, overlapped=overlapped)
+        except OSError as e:
+            if getattr(e, "winerror", None) == ERROR_IO_PENDING:
+                return True
+            self._handle_read_error(handle, e)
+            return False
+        return True
+
+    def _complete_read(
+        self,
+        handle: HANDLE,
+        event_buffer: ctypes.Array[ctypes.c_char],
+        overlapped: OVERLAPPED,
+        *,
+        wait: bool,
+    ) -> bool:
+        """Retrieve an overlapped read result; return ``False`` only if still incomplete."""
+        transferred = DWORD()
+        try:
+            GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(transferred), wait)
+        except OSError as e:
+            if not wait and getattr(e, "winerror", None) == ERROR_IO_INCOMPLETE:
+                return False
+            self._handle_read_error(handle, e)
+            return True
+        self._enqueue_buffer(event_buffer, transferred.value)
+        return True
+
     def _run(self) -> None:
-        with self._lock:
-            assert self._handle is None
-            handle = self._handle = _get_directory_handle(self._path)
-        try:
-            # Capture the initial NT device path in the same VOLUME_NAME_NT namespace
-            # used by _is_observed_path_deleted() so later comparisons match (#1154).
-            self._observed_nt_path = _get_final_path_name(handle)
-        except OSError:
-            # If the underlying filesystem driver does not support GetFinalPathNameByHandleW,
-            # leave _observed_nt_path unset so read errors propagate rather than faking deletion.
-            self._observed_nt_path = None
+        handle: HANDLE | None = None
+        manual_reset = BOOL(1)
+        initial_state = BOOL(0)
+        read_event: HANDLE | None = None
+        flush_event: HANDLE | None = None
+        stop_event: HANDLE | None = None
         # To improve performance and reduce the window in which events can be
-        # missed, we re-use these for each call to _run_inner().
+        # missed, we re-use these for each overlapped ReadDirectoryChanges* call.
         event_buffer = ctypes.create_string_buffer(BUFFER_SIZE)
-        nbytes = DWORD()
-        self._buf_queue.put((b"", self._extended))  # indicates that this thread has started
+        overlapped = OVERLAPPED()
+        wait_any = BOOL(0)
+        read_pending = False
+
         try:
+            handle = _get_directory_handle(self._path)
+            read_event = CreateEvent(None, manual_reset, initial_state, None)
+            flush_event = CreateEvent(None, manual_reset, initial_state, None)
+            stop_event = CreateEvent(None, manual_reset, initial_state, None)
+            with self._lock:
+                assert self._handle is None
+                self._handle = handle
+                self._flush_event = flush_event
+                self._stop_event = stop_event
+                if self._pending_flushes:
+                    SetEvent(flush_event)
+                if self._should_stop:
+                    SetEvent(stop_event)
+            try:
+                # Capture the initial NT device path in the same VOLUME_NAME_NT namespace
+                # used by _is_observed_path_deleted() so later comparisons match (#1154).
+                self._observed_nt_path = _get_final_path_name(handle)
+            except OSError:
+                # If the underlying filesystem driver does not support GetFinalPathNameByHandleW,
+                # leave _observed_nt_path unset so read errors propagate rather than faking deletion.
+                self._observed_nt_path = None
+            wait_handles = (HANDLE * 3)(read_event, flush_event, stop_event)
+
+            self._buf_queue.put((b"", self._extended))  # indicates that this thread has started
             while not self._should_stop:
-                self._run_inner(handle, event_buffer, nbytes)
+                if not read_pending:
+                    read_pending = self._issue_read(handle, event_buffer, overlapped, read_event)
+                    if not read_pending:
+                        break
+                wait_result = WaitForMultipleObjects(3, wait_handles, wait_any, INFINITE)
+                if wait_result == WAIT_OBJECT_0:
+                    # Completed OS read (highest priority when multiple events are signalled).
+                    self._complete_read(handle, event_buffer, overlapped, wait=True)
+                    read_pending = False
+                elif wait_result == WAIT_OBJECT_0 + 1:
+                    # Flush requested: reset flush_event and snapshot pending markers under
+                    # self._lock, drain every already-completed OS read non-blockingly without
+                    # cancelling the live kernel watch, then enqueue the FIFO markers strictly
+                    # after those buffers. If _complete_read(..., wait=False) returns False
+                    # (ERROR_IO_INCOMPLETE), no completed buffer is available at this point;
+                    # the active overlapped read remains armed while the flush markers are queued.
+                    with self._lock:
+                        ResetEvent(flush_event)
+                        flushes = self._pending_flushes
+                        self._pending_flushes = []
+                    while read_pending and not self._should_stop:
+                        if not self._complete_read(handle, event_buffer, overlapped, wait=False):
+                            break
+                        read_pending = False
+                        if self._should_stop:
+                            break
+                        read_pending = self._issue_read(handle, event_buffer, overlapped, read_event)
+                    for done in flushes:
+                        self._buf_queue.put(done)
+                else:
+                    # Stop signalled (or unexpected wait status).
+                    break
         finally:
+            # Cancel any in-flight overlapped read and wait for the kernel to release
+            # event_buffer/overlapped before closing handles or letting Python free them.
+            if read_pending and handle is not None:
+                with contextlib.suppress(OSError):
+                    _cancel_handle_io(handle)
+                with contextlib.suppress(OSError):
+                    GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(DWORD()), BOOL(1))
             # Note that a HANDLE value can be re-used by the OS once we close
             # it.  So we need to be careful not to hang on to the value after
             # we close it.
             with self._lock:
                 self._handle = None
-            _close_directory_handle(handle)
+                self._flush_event = None
+                self._stop_event = None
+                remaining = self._pending_flushes
+                self._pending_flushes = []
+            for h in (handle, read_event, flush_event, stop_event):
+                if h is not None:
+                    _close_directory_handle(h)
+            for done in remaining:
+                done.set()
+            wake_queued_flushes(self._buf_queue)
+            # Wake any emitter blocked in _buf_queue.get(timeout=...) so stop()/join()
+            # returns immediately instead of waiting for the full emitter timeout.
+            self._buf_queue.put(None)
 
     def start(self) -> None:
         with self._lock:
@@ -833,26 +1045,64 @@ class DirectoryChangeReader:
             self._should_stop = True
             reader_thread = self._reader_thread
             if reader_thread is None:
+                remaining = self._pending_flushes
+                self._pending_flushes = []
+                for done in remaining:
+                    done.set()
+                wake_queued_flushes(self._buf_queue)
                 return  # never started
             self._reader_thread = None
-        # Re-issue CancelIoEx until the reader exits so a stop() landing
-        # between _run()'s while-check and ReadDirectoryChangesW() cannot
-        # miss cancelling the newly issued read and deadlock join().
+            if self._stop_event is not None:
+                with contextlib.suppress(OSError):
+                    SetEvent(self._stop_event)
+            if self._handle is not None:
+                _cancel_handle_io(self._handle)
+        # Re-issue stop signal and CancelIoEx until the reader exits so a stop()
+        # landing before _run() finishes setup cannot deadlock join().
         while reader_thread.is_alive():
             with self._lock:
+                if self._stop_event is not None:
+                    with contextlib.suppress(OSError):
+                        SetEvent(self._stop_event)
                 if self._handle is not None:
-                    # Note that we don't close the handle here but let the reader
-                    # thread do that.  The _should_stop flag will tell it to exit the
-                    # _run loop, cleanup and exit.  Since it might be blocked inside
-                    # ReadDirectoryChangesW, we call CancelIoEx to wake it. This
-                    # cancel call is done while holding self._lock so that the run
-                    # thread cannot race with us and close the handle before we
-                    # make this call.
+                    # Cancel while holding self._lock so _run() cannot close the
+                    # handle concurrently before CancelIoEx runs.
                     _cancel_handle_io(self._handle)
             reader_thread.join(timeout=0.05)
+        wake_queued_flushes(self._buf_queue)
+        # Re-enqueue the EOF sentinel after draining so wake_queued_flushes()
+        # does not swallow the None put by _run() before the emitter pops it.
+        self._buf_queue.put(None)
 
-    def get_events(self, timeout: Seconds) -> list[WinAPINativeEvent]:
+    def enqueue_flush(self, done: threading.Event) -> bool:
+        """Request that the reader thread place a FIFO flush marker after all completed OS reads.
+
+        Returns ``True`` if accepted, or ``False`` (after setting ``done``) if
+        the reader has already been stopped.
+        """
+        with self._lock:
+            if self._should_stop:
+                done.set()
+                return False
+            self._pending_flushes.append(done)
+            if self._flush_event is not None:
+                with contextlib.suppress(OSError):
+                    SetEvent(self._flush_event)
+            return True
+
+    @staticmethod
+    def _append_parsed_events(events: list[WinAPINativeEvent], buf: bytes, *, is_extended: bool) -> None:
+        if not buf:
+            return
+        if is_extended:
+            events.extend(_parse_extended_event_buffer(buf))
+        else:
+            for action, src_path in _parse_event_buffer(buf):
+                events.append(WinAPINativeEvent(action, src_path, is_attrib=False, is_directory=None))
+
+    def _get_events_with_flushes(self, timeout: Seconds) -> tuple[list[WinAPINativeEvent], list[threading.Event]]:
         events: list[WinAPINativeEvent] = []
+        flushes: list[threading.Event] = []
         # Collect for ``timeout`` from the first buffer: waiting a full ``timeout``
         # after each buffer never returns while the watched tree keeps changing.
         # Starting the clock at the first buffer, not at the call, keeps buffers
@@ -862,16 +1112,37 @@ class DirectoryChangeReader:
         while True:
             wait = timeout if deadline is None else max(deadline - time.monotonic(), 0)
             try:
-                buf, is_extended = self._buf_queue.get(timeout=wait)
+                item = self._buf_queue.get(timeout=wait)
             except queue.Empty:
+                break
+            if item is None:
+                # Reader thread exited (stop() or fatal error): return immediately.
+                break
+            if isinstance(item, threading.Event):
+                flushes.append(item)
+                # Drain any buffers/markers already queued without blocking, then
+                # return immediately instead of waiting for the batching deadline.
+                while True:
+                    try:
+                        extra = self._buf_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if extra is None:
+                        break
+                    if isinstance(extra, threading.Event):
+                        flushes.append(extra)
+                    else:
+                        buf, is_extended = extra
+                        self._append_parsed_events(events, buf, is_extended=is_extended)
                 break
             if deadline is None:
                 deadline = time.monotonic() + timeout
-            if not buf:
-                continue
-            if is_extended:
-                events.extend(_parse_extended_event_buffer(buf))
-            else:
-                for action, src_path in _parse_event_buffer(buf):
-                    events.append(WinAPINativeEvent(action, src_path, is_attrib=False, is_directory=None))
-        return _drop_case_only_rename_deletions(events)
+            buf, is_extended = item
+            self._append_parsed_events(events, buf, is_extended=is_extended)
+        return _drop_case_only_rename_deletions(events), flushes
+
+    def get_events(self, timeout: Seconds) -> list[WinAPINativeEvent]:
+        events, flushes = self._get_events_with_flushes(timeout)
+        for done in flushes:
+            done.set()
+        return events
