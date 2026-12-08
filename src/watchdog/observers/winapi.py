@@ -559,6 +559,10 @@ def _is_observed_path_deleted(handle: HANDLE, path: str) -> bool:
     except OSError as e:
         # Only treat explicit missing-path errors as deletion; network/SMB errors
         # (e.g. ERROR_NETNAME_DELETED) must return False so the real OSError propagates.
+        # TODO: Also handle STATUS_DELETE_PENDING (e.g. via FileStandardInfo.DeletePending):
+        # concurrent root deletion can fail ReadDirectoryChangesExW with WinError 5
+        # (ERROR_ACCESS_DENIED) before GetFinalPathNameByHandleW reports missing path
+        # (seen intermittently in tests/test_emitter.py::test_delete_self on Windows 3.14t).
         return getattr(e, "winerror", None) in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND)
     # Any path inequality (including moves to $Recycle.Bin, renames, or atomic
     # directory replacements) means the handle no longer points at the watched path.
