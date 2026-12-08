@@ -17,6 +17,7 @@ from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, ClassVar, NewType, Protocol, cast
 
 from watchdog.utils import BaseThread, UnsupportedLibcError
+from watchdog.utils.flush import FlushWakePipe, wait_for_flush, wake_queued_flushes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -249,12 +250,15 @@ class InotifyFD(BaseThread):
         self._closed = False
         self._is_reading = True
         self._kill_r, self._kill_w = os.pipe()
+        # Separate wake pipe so flush() can wake poll() without closing the FD.
+        self._flush_pipe = FlushWakePipe()
 
         # used by _check_inotify_fd to tell if we can read _inotify_fd without blocking
         if hasattr(select, "poll"):
             self._poller: select.poll | None = select.poll()
             self._poller.register(self._inotify_fd, select.POLLIN)
             self._poller.register(self._kill_r, select.POLLIN)
+            self._poller.register(self._flush_pipe.fileno(), select.POLLIN)
         else:
             self._poller = None
 
@@ -263,8 +267,9 @@ class InotifyFD(BaseThread):
 
         # Unbounded FIFO queue decoupling kernel FD reads from callback dispatch;
         # absorbs bursts without IN_Q_OVERFLOW (grows if producer permanently outpaces dispatch).
-        self._raw_queue: SimpleQueue[bytes] = SimpleQueue()
+        self._raw_queue: SimpleQueue[bytes | threading.Event] = SimpleQueue()
         self._dispatch_error: BaseException | None = None
+        self._dispatch_thread: threading.Thread | None = None
 
     @classmethod
     def _create_inotify_fd(cls) -> int:
@@ -324,6 +329,26 @@ class InotifyFD(BaseThread):
     def on_thread_stop(self) -> None:
         self.close()
 
+    def is_internal_thread(self) -> bool:
+        """Return True if called from the inotify reader or dispatcher thread."""
+        return threading.current_thread() in (self, self._dispatch_thread)
+
+    def flush(self) -> None:
+        """Drain all currently readable kernel inotify bytes through callback dispatch."""
+        if self.is_internal_thread():
+            return
+        if self._closed or not self.is_alive():
+            return
+        done = self._flush_pipe.request()
+        if done is not None:
+            wait_for_flush(done, lambda: not self._closed and self.is_alive())
+
+    def _wake_pending_flushes(self) -> None:
+        flush_pipe = getattr(self, "_flush_pipe", None)
+        if flush_pipe is not None:
+            flush_pipe.disable()
+        wake_queued_flushes(self._raw_queue)
+
     def run(self) -> None:
         """Read raw event chunks from `inotify` into C-extension SimpleQueue and dispatch on worker thread."""
         dispatch_thread = threading.Thread(
@@ -331,6 +356,7 @@ class InotifyFD(BaseThread):
             name="InotifyFD-Dispatcher",
             daemon=True,
         )
+        self._dispatch_thread = dispatch_thread
         dispatch_started = False
         try:
             dispatch_thread.start()
@@ -338,22 +364,37 @@ class InotifyFD(BaseThread):
             last_read_t = 0.0
             while self.should_keep_running() and not self._closed:
                 event_buffer = self._read_event_buffer(DEFAULT_EVENT_BUFFER_SIZE)
-                if not event_buffer:
-                    continue
-                now = time.perf_counter()
-                # If this read arrived shortly after the previous batch, coalesce trailing
-                # burst chunks up to _COALESCE_MAX_BYTES before waking the dispatcher.
-                if (now - last_read_t) < _COALESCE_BURST_GAP_S and len(event_buffer) < _COALESCE_MAX_BYTES:
-                    event_buffer = self._coalesce_event_buffer(event_buffer, now + _COALESCE_WINDOW_S)
+                if event_buffer:
                     now = time.perf_counter()
-                last_read_t = now
-                self._raw_queue.put(event_buffer)
+                    # If this read arrived shortly after the previous batch, coalesce trailing
+                    # burst chunks up to _COALESCE_MAX_BYTES before waking the dispatcher.
+                    if (now - last_read_t) < _COALESCE_BURST_GAP_S and len(event_buffer) < _COALESCE_MAX_BYTES:
+                        event_buffer = self._coalesce_event_buffer(event_buffer, now + _COALESCE_WINDOW_S)
+                        now = time.perf_counter()
+                    last_read_t = now
+                    self._raw_queue.put(event_buffer)
+                flush_requests = self._flush_pipe.drain()
+                if flush_requests:
+                    try:
+                        # Drain all remaining kernel-buffered events before enqueuing flush fences.
+                        while self.should_keep_running() and not self._closed:
+                            more = self._read_event_buffer(DEFAULT_EVENT_BUFFER_SIZE, timeout_ms=0)
+                            if not more:
+                                break
+                            self._raw_queue.put(more)
+                        for done in flush_requests:
+                            self._raw_queue.put(done)
+                        flush_requests = []
+                    finally:
+                        for done in flush_requests:
+                            done.set()
         finally:
             if dispatch_started:
                 # Wake and stop the dispatcher thread.
                 self._raw_queue.put(b"")
                 dispatch_thread.join(timeout=5)
             else:
+                self._wake_pending_flushes()
                 self.close()
         if self._dispatch_error is not None:
             raise self._dispatch_error
@@ -379,24 +420,28 @@ class InotifyFD(BaseThread):
         """Consume raw byte chunks from SimpleQueue, unpack structs, and invoke callbacks."""
         try:
             while True:
-                event_buffer = self._raw_queue.get()
+                item = self._raw_queue.get()
                 while True:
-                    if not event_buffer:
+                    if isinstance(item, threading.Event):
+                        item.set()
+                    elif not item:
                         return
-                    if self._closed:
+                    elif not self._closed:
+                        for wd, mask, cookie, name in InotifyFD._parse_event_buffer(item):
+                            if wd != -1 or mask & InotifyConstants.IN_Q_OVERFLOW:
+                                self.handle_event(InotifyEvent(wd, mask, cookie, name))
+                    else:
                         # Skip dispatching trailing events after instance has closed
                         break
-
-                    for wd, mask, cookie, name in InotifyFD._parse_event_buffer(event_buffer):
-                        if wd != -1 or mask & InotifyConstants.IN_Q_OVERFLOW:
-                            self.handle_event(InotifyEvent(wd, mask, cookie, name))
                     try:
-                        event_buffer = self._raw_queue.get_nowait()
+                        item = self._raw_queue.get_nowait()
                     except Empty:
                         break
         except BaseException as exc:
             self._dispatch_error = exc
             self.stop()
+        finally:
+            self._wake_pending_flushes()
 
     def close(self) -> None:
         """Closes the inotify instance and removes all associated watches."""
@@ -415,6 +460,11 @@ class InotifyFD(BaseThread):
                     os.write(self._kill_w, b"!")
                 else:
                     self._close_resources()
+
+        # Unblock any in-flight flush() waiters and reject new ones without closing
+        # the pipe FDs yet (the reader thread may still be inside poll()/select();
+        # _close_resources() closes the FDs once reading has stopped).
+        self._flush_pipe.disable()
 
         # execute callbacks outside of lock, as they might attempt to register / unregister watches:
         for wd, callbacks in delete_callbacks:
@@ -479,7 +529,7 @@ class InotifyFD(BaseThread):
             return any(fd == self._inotify_fd for fd, _ in self._poller.poll(timeout_ms))
 
         timeout_s = None if timeout_ms is None else timeout_ms / 1000.0
-        result = select.select([self._inotify_fd, self._kill_r], [], [], timeout_s)
+        result = select.select([self._inotify_fd, self._kill_r, self._flush_pipe.fileno()], [], [], timeout_s)
         return self._inotify_fd in result[0]
 
     def _read_event_buffer(self, event_buffer_size: int, timeout_ms: int | None = None) -> bytes:
@@ -520,6 +570,7 @@ class InotifyFD(BaseThread):
         os.close(self._inotify_fd)
         os.close(self._kill_r)
         os.close(self._kill_w)
+        self._flush_pipe.close()
 
     def _add_callback(self, path: bytes, mask: Mask, callback: WatchCallback, id_: CallbackId) -> WatchDescriptor:
         """Adds a callback for the given path to monitor events specified by the

@@ -253,7 +253,6 @@ class EventEmitter(BaseThread):
         Does nothing by default on backends without explicit flush support
         (for example, polling emitters).
         """
-        # TODO: Implement backend-specific flush() for InotifyEmitter and WindowsApiEmitter.
 
     def run(self) -> None:
         exit_error: Exception | None = None
