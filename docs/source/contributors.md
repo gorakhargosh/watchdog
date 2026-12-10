@@ -88,6 +88,7 @@
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://www.kaggle.com/dianatofficial"><img src="https://avatars.githubusercontent.com/u/117314840?v=4?s=70" width="70px;" alt="Mohammad javad Dianat"/><br /><sub><b>Mohammad javad Dianat</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=dianatofficial" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/marco8154"><img src="https://avatars.githubusercontent.com/u/234393000?v=4?s=70" width="70px;" alt="m815"/><br /><sub><b>m815</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=marco8154" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/Zacharon"><img src="https://avatars.githubusercontent.com/u/113211893?v=4?s=70" width="70px;" alt="Zach"/><br /><sub><b>Zach</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=Zacharon" title="Tests">⚠️</a></td>
     </tr>
   </tbody>
 </table>
