@@ -132,6 +132,26 @@ def test_observer_delivers_created_events(tmp_path, generate_full_events):
         assert not observer._inotify_fd.is_alive()  # noqa: SLF001
 
 
+def test_recursive_watch_of_current_directory(tmp_path, monkeypatch):
+    events = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_created(self, event):
+            events.put(event)
+
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path)
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), ".", recursive=True)
+        observer.start()
+        (tmp_path / "sub" / "marker").touch()
+        assert events.get(timeout=5) == FileCreatedEvent(os.path.join(".", "sub", "marker"))
+    finally:
+        observer.stop()
+        observer.join(timeout=5)
+
+
 @pytest.mark.parametrize("recursive", [True, False])
 @pytest.mark.parametrize("running", [True, False])
 def test_missing_root_raises_and_can_be_retried(tmp_path, recursive, running):
