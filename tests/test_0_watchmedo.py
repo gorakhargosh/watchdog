@@ -291,6 +291,32 @@ def test_shell_command_windows_path_with_spaces_is_single_argument(tmpdir, capfd
 
 
 @pytest.mark.skipif(
+    not platform.is_windows(),
+    reason="Windows-specific: verifies templates that quote the placeholder",
+)
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ('"${watch_src_path}"', ["{path}"]),
+        ('--opt="${watch_src_path}"', ["--opt={path}"]),
+        ("'file changed: ${watch_src_path}'", ["file changed: {path}"]),
+        ("--tag#${watch_src_path}", ["--tag#{path}"]),
+        ('"${watch_src_path}" "${watch_dest_path}" end', ["{path}", "", "end"]),
+    ],
+)
+def test_shell_command_windows_quoted_placeholder(tmpdir, capfd, template, expected):
+    # Regression test: a template that quotes the placeholder itself, like the
+    # README example ``echo "${watch_src_path}"``, must still pass the path as
+    # one argument, without stray quote characters.
+    src_path = str(tmpdir.join("My Documents\\a.txt"))
+    command = f'{sys.executable} -c "import sys; print(sys.argv[1:])" {template}'
+    trick = ShellCommandTrick(command, wait_for_process=True)
+    trick.on_any_event(FileModifiedEvent(src_path))
+    captured = capfd.readouterr()
+    assert captured.out.strip() == repr([arg.format(path=src_path) for arg in expected])
+
+
+@pytest.mark.skipif(
     platform.is_windows(),
     reason="POSIX-specific: tests single-argument path handling",
 )
