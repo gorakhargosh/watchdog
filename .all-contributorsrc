@@ -595,6 +595,15 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "Zacharon",
+      "name": "Zach",
+      "avatar_url": "https://avatars.githubusercontent.com/u/113211893?v=4",
+      "profile": "https://github.com/Zacharon",
+      "contributions": [
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,
