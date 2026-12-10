@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import itertools
 import os
 import sys
 from collections import defaultdict
@@ -142,7 +141,8 @@ class DirectorySnapshotDiff:
                     first_unused += 1
                 old_uid = ref.inode(old_path)
                 match = None
-                for new_path in itertools.islice(new_paths, first_unused, None):
+                for index in range(first_unused, len(new_paths)):
+                    new_path = new_paths[index]
                     if new_path in used or not is_same_entry(old_path, new_path):
                         continue
                     if snapshot.inode(new_path) == old_uid:
