@@ -35,7 +35,7 @@ from watchdog.events import (
     FileSystemEventHandler,
 )
 from watchdog.observers.api import ObservedWatch
-from watchdog.observers.inotify import InotifyEmitter, InotifyObserver, InotifyWatchGroup
+from watchdog.observers.inotify import InotifyEmitter, InotifyObserver, InotifyWatchGroup, _walk_no_cycles
 from watchdog.observers.inotify_c import (
     WATCHDOG_ALL_EVENTS,
     InotifyConstants,
@@ -1097,3 +1097,113 @@ def test_flush_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
         inotify_fd.stop()
         inotify_fd.join(timeout=5)
         assert not inotify_fd.is_alive()
+
+
+def test_walk_no_cycles_terminates_on_symlink_cycle(tmp_path: Path) -> None:
+    """A symlink cycle must not make the inotify walk enumerate forever.
+
+    With follow_symlink, os.walk() on a tree containing a link back at an
+    ancestor never terminates (every alias level adds another path, and two
+    links branch exponentially). The walk used to register watches and to
+    synthesize creation events must stop at the cycle instead.
+    """
+    watched = tmp_path / "watched"
+    cyclic = watched / "cyclic"
+    (cyclic / "real").mkdir(parents=True)
+    # Both links point back at a directory already on the walk's path:
+    # ``loop`` at the walk root, ``self`` at its own directory.
+    os.symlink("..", cyclic / "loop")
+    os.symlink(".", cyclic / "self")
+
+    roots = [root for root, _dirs, _files in _walk_no_cycles(os.fsencode(watched), follow_symlink=True)]
+    assert sorted(roots) == sorted(map(os.fsencode, [watched, cyclic, cyclic / "real"]))
+
+
+def test_walk_no_cycles_matches_os_walk_without_cycles(tmp_path: Path) -> None:
+    """Without a cycle, the walk must yield exactly what os.walk() yields."""
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "c").mkdir()
+    (tmp_path / "a" / "f.txt").write_text("x")
+    os.symlink("a", tmp_path / "link_a")
+
+    for follow_symlink in (False, True):
+        expected = sorted(
+            (root, sorted(dirs), sorted(files))
+            for root, dirs, files in os.walk(os.fsencode(tmp_path), followlinks=follow_symlink)
+        )
+        got = sorted(
+            (root, sorted(dirs), sorted(files))
+            for root, dirs, files in _walk_no_cycles(os.fsencode(tmp_path), follow_symlink=follow_symlink)
+        )
+        assert got == expected
+
+
+def _wait_for_marker_event(events: Queue, marker: Path, timeout: float = 5.0) -> bool:
+    """True if an event for ``marker`` (by real path) arrives within ``timeout``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            event = events.get(timeout=deadline - time.monotonic())
+        except Empty:
+            return False
+        if os.path.realpath(event.src_path) == os.path.realpath(marker):
+            return True
+    return False
+
+
+def test_observer_survives_symlink_cycle_at_start(tmp_path: Path) -> None:
+    """A cycle already in the watched tree must not wedge the observer at start."""
+    events: Queue[FileSystemEvent] = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event: FileSystemEvent) -> None:
+            events.put(event)
+
+    watched = tmp_path / "watched"
+    cyclic = watched / "cyclic"
+    cyclic.mkdir(parents=True)
+    os.symlink("..", cyclic / "loop")
+    os.symlink(".", cyclic / "self")
+
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), watched, recursive=True, follow_symlink=True)
+        observer.start()
+
+        marker = watched / "marker.txt"
+        marker.write_text("hi")
+        assert _wait_for_marker_event(events, marker)
+    finally:
+        observer.stop()
+        observer.join(timeout=5)
+        assert not observer.is_alive()
+
+
+def test_observer_survives_symlink_cycle_created_after_start(tmp_path: Path) -> None:
+    """A cycle created after start must not wedge the observer either."""
+    events: Queue[FileSystemEvent] = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event: FileSystemEvent) -> None:
+            events.put(event)
+
+    watched = tmp_path / "watched"
+    watched.mkdir()
+
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), watched, recursive=True, follow_symlink=True)
+        observer.start()
+
+        cyclic = watched / "newdir"
+        cyclic.mkdir()
+        os.symlink("..", cyclic / "loop")
+        os.symlink(".", cyclic / "self")
+
+        marker = watched / "marker.txt"
+        marker.write_text("hi")
+        assert _wait_for_marker_event(events, marker)
+    finally:
+        observer.stop()
+        observer.join(timeout=5)
+        assert not observer.is_alive()
