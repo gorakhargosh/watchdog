@@ -117,7 +117,7 @@ from watchdog.utils.flush import wait_for_flush
 from watchdog.utils.watch_tree import INVALID_WATCH_DESCRIPTOR, DirNode, WatchTree
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from watchdog.events import FileSystemEventCtor
@@ -127,6 +127,80 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _INVALID_WD = WatchDescriptor(INVALID_WATCH_DESCRIPTOR)
+
+
+def _dir_identity(path: bytes, st: os.stat_result) -> tuple[int, int] | bytes:
+    """Identity of a directory for a walk's cycle check.
+
+    Filesystems that report no inode (some VFS, FAT and network mounts)
+    would give every directory the same ``(0, st_dev)`` identity, so the
+    walk would treat every one after the first as already visited; they
+    fall back to the directory's normalized real path
+    (same rationale as ``DirectorySnapshot.walk``).
+    """
+    if st.st_ino:
+        return (st.st_ino, st.st_dev)
+    return os.path.realpath(path)
+
+
+def _walk_no_cycles(root: bytes, *, follow_symlink: bool) -> Iterator[tuple[bytes, list[bytes], list[bytes]]]:
+    """Like :func:`os.walk`, but never re-enters a directory already on the walk's own path.
+
+    With ``follow_symlink``, a symlink cycle (a link pointing back at an
+    ancestor) would otherwise make :func:`os.walk` enumerate the tree
+    forever: every alias level adds another path, and two links branch
+    exponentially, so the emitter thread never returns. A directory
+    reachable twice through sibling symlinks is still walked once per
+    path, like ``DirectorySnapshot.walk``.
+    """
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        return
+    active: set[tuple[int, int] | bytes] = {_dir_identity(root, root_st)}
+    yield from _walk_no_cycles_from(root, active, follow_symlink=follow_symlink)
+
+
+def _walk_no_cycles_from(
+    root: bytes, active: set[tuple[int, int] | bytes], *, follow_symlink: bool
+) -> Iterator[tuple[bytes, list[bytes], list[bytes]]]:
+    try:
+        with os.scandir(root) as it:
+            entries = list(it)
+    except OSError:
+        return
+    dirnames: list[bytes] = []
+    filenames: list[bytes] = []
+    for entry in entries:
+        try:
+            # Follows symlinks, like os.walk: a link to a directory is
+            # listed as a directory even when it is not descended into.
+            is_dir = entry.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            dirnames.append(entry.name)
+        else:
+            filenames.append(entry.name)
+    yield root, dirnames, filenames
+    for dirname in dirnames:
+        child = os.path.join(root, dirname)
+        # Without follow_symlink, os.walk still descends into real
+        # subdirectories; it only refuses to follow symlinked ones.
+        if not follow_symlink and os.path.islink(child):
+            continue
+        try:
+            st = os.stat(child)
+        except OSError:
+            continue
+        identity = _dir_identity(child, st)
+        if identity in active:
+            continue
+        active.add(identity)
+        try:
+            yield from _walk_no_cycles_from(child, active, follow_symlink=follow_symlink)
+        finally:
+            active.discard(identity)
 
 
 @dataclass
@@ -331,7 +405,7 @@ class InotifyWatchGroup(WatchCallback):
         # TODO: Reconcile concurrent directory discovery with real
         # inotify queue events to eliminate duplicate synthesized events and redundant add_callback calls.
         events = []
-        for root, dirnames, filenames in os.walk(src_path, followlinks=self.follow_symlink):
+        for root, dirnames, filenames in _walk_no_cycles(src_path, follow_symlink=self.follow_symlink):
             if not (node := self._tree.find_node_by_path(root)):
                 # Not watched: it could not be, or it appeared after the watches were added (e.g. a copy
                 # still in progress) and its own queued IN_CREATE event will watch it and report its content
@@ -460,11 +534,30 @@ class InotifyWatchGroup(WatchCallback):
         is_dir = os.path.isdir(path)
         self._add_callback(path)
         if is_dir and self.is_recursive:
-            for root, dirnames, _ in os.walk(path, followlinks=self.follow_symlink):
+            # A directory reachable through more than one path (a symlink
+            # alias, or a cycle back at an ancestor) needs only one watch:
+            # inotify watches inodes, so registering the same directory twice
+            # only overwrites the callback and makes its events report under
+            # the alias path. Skip directories whose real path is already
+            # watched, including ones added by this very scan.
+            seen: set[bytes] = set()
+            for watched_path in self._active_callbacks_by_path:
+                try:
+                    seen.add(os.path.realpath(watched_path))
+                except OSError:
+                    continue
+            for root, dirnames, _ in _walk_no_cycles(path, follow_symlink=self.follow_symlink):
                 for dirname in dirnames:
                     full_path = os.path.join(root, dirname)
                     if not self.follow_symlink and os.path.islink(full_path):
                         continue
+                    try:
+                        real_path = os.path.realpath(full_path)
+                    except OSError:
+                        continue
+                    if real_path in seen:
+                        continue
+                    seen.add(real_path)
                     self._add_callback(full_path)
 
     def _add_callback(self, path: bytes) -> None:
