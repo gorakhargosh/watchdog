@@ -232,6 +232,36 @@ def test_recursive_watch_ignores_subdirectory_errors(tmp_path, monkeypatch, erro
         assert not observer.is_alive()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+def test_unreadable_root_and_subdirectories(tmp_path, recwarn):
+    sub1, sub2, ok_dir = tmp_path / "sub1", tmp_path / "sub2", tmp_path / "ok"
+    for path, mode in ((sub1, 0o000), (sub2, 0o000), (ok_dir, 0o700)):
+        path.mkdir(mode=mode)
+    events, handler = Queue(), FileSystemEventHandler()
+    handler.on_created = events.put
+    observer = InotifyObserver()
+    try:
+        observer.schedule(handler, sub1)
+        with pytest.raises(PermissionError):
+            observer.start()
+        assert not observer.emitters
+        assert not observer._inotify_fd._watch_for_wd  # noqa: SLF001
+        observer.schedule(handler, tmp_path, recursive=True, event_filter=[FileCreatedEvent])
+        observer.start()
+        emitter = next(iter(observer.emitters))
+        assert -1 not in observer._inotify_fd._watch_for_wd  # noqa: SLF001
+        assert -1 not in emitter._inotify._tree.nodes_by_wd  # noqa: SLF001
+        assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+        (marker := ok_dir / "marker").touch()
+        assert events.get(timeout=5) == FileCreatedEvent(str(marker))
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        sub1.chmod(0o700)
+        sub2.chmod(0o700)
+
+
 @pytest.mark.parametrize("error", [errno.ENOSPC, errno.EMFILE])
 def test_recursive_watch_limit_on_subdirectory_reaches_caller(tmp_path, monkeypatch, error):
     skipped = tmp_path / "skipped"
