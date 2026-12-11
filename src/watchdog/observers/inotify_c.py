@@ -288,7 +288,15 @@ class InotifyFD(BaseThread):
                 cls._instance.start()
             return cls._instance
 
-    def add_callback(self, path: bytes, mask: Mask, callback: WatchCallback, id_: CallbackId) -> WatchDescriptor:
+    def add_callback(
+        self,
+        path: bytes,
+        mask: Mask,
+        callback: WatchCallback,
+        id_: CallbackId,
+        *,
+        idempotent: bool = False,
+    ) -> WatchDescriptor:
         """Adds a callback for the given path to monitor events specified by the
         mask. If a watch already exists for the given path, it is reused.
         If a callback with the given id_ already exists for this watch, it is overwritten and a warning is generated.
@@ -302,9 +310,11 @@ class InotifyFD(BaseThread):
         :param id_:
             Some form of id usd to identify the callback (for example to remove it later on...).
             The id must be unique only within a given watch.
+        :param idempotent:
+            Do not warn or replace an existing identical callback.
         """
         with self._lock:
-            return self._add_callback(path, mask, callback, id_)
+            return self._add_callback(path, mask, callback, id_, idempotent=idempotent)
 
     def remove_callbacks(self, callbacks: list[tuple[WatchDescriptor, CallbackId]]) -> None:
         """Removes callbacks from WatchDescriptors. If a callback was the last
@@ -572,7 +582,15 @@ class InotifyFD(BaseThread):
         os.close(self._kill_w)
         self._flush_pipe.close()
 
-    def _add_callback(self, path: bytes, mask: Mask, callback: WatchCallback, id_: CallbackId) -> WatchDescriptor:
+    def _add_callback(
+        self,
+        path: bytes,
+        mask: Mask,
+        callback: WatchCallback,
+        id_: CallbackId,
+        *,
+        idempotent: bool = False,
+    ) -> WatchDescriptor:
         """Adds a callback for the given path to monitor events specified by the
         mask. If a watch already exists for the given path, it is reused.
         If a callback with the given id_ already exists for this watch, it is overwritten and a warning is generated.
@@ -589,7 +607,10 @@ class InotifyFD(BaseThread):
         """
         watch = self._get_or_create_watch(path, mask)
 
-        if id_ in watch.callbacks:
+        existing_callback = watch.callbacks.get(id_)
+        if idempotent and existing_callback is callback:
+            return watch.wd
+        if existing_callback is not None:
             msg = f"Callback with id '{id_}' already exists for watch {watch.short_str()}, it will be overwritten."
             warnings.warn(msg, RuntimeWarning, stacklevel=3)
         watch.callbacks[id_] = callback
