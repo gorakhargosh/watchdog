@@ -310,9 +310,9 @@ class InotifyFD(BaseThread):
         """Return the kernel's watch descriptor for ``path``.
 
         A path whose inode is already watched gets its existing descriptor back, with ``mask``
-        as its new event mask: nothing is queued and no callback changes. Otherwise the kernel
-        creates a watch that no callback owns yet, so pass the path to :meth:`add_callback`
-        next.
+        added to the events it reports and none removed, so the other callbacks on the watch
+        keep theirs: no callback changes. Otherwise the kernel creates a watch that no callback
+        owns yet, so pass the path to :meth:`add_callback` next.
 
         :param path:
             Path to look up.
@@ -320,7 +320,7 @@ class InotifyFD(BaseThread):
             Event bit mask, as passed to :meth:`add_callback`.
         """
         with self._lock:
-            wd = inotify_add_watch(self._inotify_fd, path, mask)
+            wd = inotify_add_watch(self._inotify_fd, path, Mask(InotifyConstants.IN_MASK_ADD | mask))
             if wd == -1:
                 InotifyFD._raise_error()
             return WatchDescriptor(wd)

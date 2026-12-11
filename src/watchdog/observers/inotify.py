@@ -128,9 +128,6 @@ logger = logging.getLogger(__name__)
 
 _INVALID_WD = WatchDescriptor(INVALID_WATCH_DESCRIPTOR)
 
-_DIRECTORY_READ_EVENTS = Mask(InotifyConstants.IN_ACCESS | InotifyConstants.IN_OPEN | InotifyConstants.IN_CLOSE_NOWRITE)
-"""Events that reading a directory reports on its own watch and on its parent's."""
-
 
 @dataclass
 class InotifyWatchGroup(WatchCallback):
@@ -253,11 +250,9 @@ class InotifyWatchGroup(WatchCallback):
         """Reconcile recursive watches with the tree after the kernel drops events.
 
         An overflow loses events, not watches, so the watches are reconciled in place rather than
-        removed and added again, and the walk that finds new directories queues nothing. Removing
-        every watch queues an ``IN_IGNORED`` event per directory, and reading every directory
-        queues ``IN_OPEN``, ``IN_ACCESS`` and ``IN_CLOSE_NOWRITE``: on a tree with more
-        directories than ``fs.inotify.max_queued_events`` either one overflows the queue again,
-        and each overflow would start another rebuild.
+        removed and added again. Removing every watch queues an ``IN_IGNORED`` event per directory:
+        on a tree with more directories than ``fs.inotify.max_queued_events`` that overflows the
+        queue again, and each overflow would start another rebuild.
         """
         with self._lock:
             if not self.is_active:
@@ -484,21 +479,18 @@ class InotifyWatchGroup(WatchCallback):
     def _reconcile_callbacks(self) -> None:
         """Match the watches to the tree without touching the ones that are still right.
 
-        The walk must queue nothing itself. Reading a directory reports ``IN_OPEN``,
-        ``IN_ACCESS`` and ``IN_CLOSE_NOWRITE`` on its watch and its parent's, so the watches
-        drop those events until the walk is done. ``inotify_add_watch`` on a watched directory
-        replaces its mask and returns its existing descriptor, so the same call also shows
-        which descriptors are still the kernel's. Watches whose path is gone are removed,
-        unwatched directories are added, and a path whose descriptor changed (deleted and
-        created again while events were lost) gets the new one.
+        ``inotify_add_watch`` on a watched directory returns its existing descriptor, so probing
+        each watched path shows which descriptors are still the kernel's. A watch whose path is
+        gone, or now holds another directory (deleted and created again while events were lost),
+        is removed. The walk then adds the directories that have no watch, and removes the
+        watches the walk no longer finds.
         """
-        quiet_mask = Mask(self.event_mask & ~_DIRECTORY_READ_EVENTS)
-        # ``_active_callbacks_by_path`` is rebuilt from the tree on every access: read it once per
-        # pass, never per directory.
-        stale = []
+        kept: dict[bytes, WatchDescriptor] = {}
+        stale: list[WatchDescriptor] = []
         for path, wd in self._active_callbacks_by_path.items():
             try:
-                if self._inotify_fd.watch_descriptor_for(path, quiet_mask) == wd:
+                if self._inotify_fd.watch_descriptor_for(path, self.event_mask) == wd:
+                    kept[path] = wd
                     continue
             except OSError:
                 if path == self.path:
@@ -507,36 +499,24 @@ class InotifyWatchGroup(WatchCallback):
         if stale:
             self._remove_callbacks(stale)
         present = set()
-        try:
-            for path in self._paths_to_watch(self.path):
-                present.add(path)
-                self._add_callback(path, quiet_mask)  # a no-op for a directory that is still watched
-        finally:
-            if quiet_mask != self.event_mask:
-                for path in self._active_callbacks_by_path:
-                    try:
-                        self._inotify_fd.watch_descriptor_for(path, self.event_mask)
-                    except OSError:
-                        continue  # its deletion is reported as usual
-        gone = [wd for path, wd in self._active_callbacks_by_path.items() if path not in present]
+        for path in self._paths_to_watch(self.path):
+            present.add(path)
+            self._add_callback(path)  # a no-op for a directory that is still watched
+        gone = [wd for path, wd in kept.items() if path not in present]
         if gone:
             self._remove_callbacks(gone)
 
-    def _add_callback(self, path: bytes, mask: Mask | None = None) -> None:
+    def _add_callback(self, path: bytes) -> None:
         """Adds a callback for the given path to monitor events specified by the
         mask.
 
         :param path:
             Path to monitor
-        :param mask:
-            Event mask for the watch; the watch group's own when ``None``.
         """
         if (existing := self._tree.find_node_by_path(path)) is not None and existing.wd != _INVALID_WD:
             return
         try:
-            wd = self._inotify_fd.add_callback(
-                path, self.event_mask if mask is None else mask, self._callback, self._id
-            )
+            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id)
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
