@@ -55,15 +55,28 @@ logger = logging.getLogger(__name__)
 echo_events = functools.partial(echo.echo, write=lambda msg: logger.info(msg))
 
 
-def _strip_quoting_marks(token: str) -> str:
-    """Remove surrounding quotes from a token.
+def _split_windows_command(command: str, context: dict[str, str]) -> list[str]:
+    """Split a command template into words, then substitute ``context`` into each word.
 
-    ``shlex.split(posix=False)`` keeps the quotes around tokens on Windows,
-    which would otherwise be passed to the subprocess verbatim.
+    Splitting before substituting keeps each path in one argument whether or not
+    the template quotes the placeholder (``"${watch_src_path}"``). Backslashes are
+    not escape characters, so Windows paths in the template are kept as written.
+    An unquoted word that only an empty value filled (``${watch_dest_path}`` for
+    an event that is not a move) is dropped; a quoted one stays an empty argument.
     """
-    if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
-        return token[1:-1]
-    return token
+    from string import Template
+
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""
+    lexer.commenters = ""
+    bare_words = set(command.split())
+    words: list[str] = []
+    for word in lexer:
+        value = Template(word).safe_substitute(**context)
+        if value or word not in bare_words:
+            words.append(value)
+    return words
 
 
 def _decode_raw_path(path: str | bytes) -> str:
@@ -183,13 +196,13 @@ class ShellCommandTrick(Trick):
                 sys.stdout.write(f"{event.event_type} {object_type} {src_path}\n")
             return
 
+        raw_paths = {"watch_src_path": src_path, "watch_dest_path": dest_path}
+
         # Quote substituted paths so that spaces and shell metacharacters in
         # file names stay intact.
         if platform.is_windows():
-            # ``shlex.split(posix=False)`` preserves backslashes in Windows
-            # paths, but it still splits on spaces. Wrap the path in double
-            # quotes (the ``_strip_quoting_marks`` pass below removes them) so
-            # paths containing spaces arrive as a single argument.
+            # Wrap the path in double quotes so that paths containing spaces
+            # stay a single argument for ``shell_executable``.
             src_path = '"' + src_path.replace('"', "") + '"'
             dest_path = '"' + dest_path.replace('"', "") + '"' if dest_path else ""
         else:
@@ -217,9 +230,10 @@ class ShellCommandTrick(Trick):
             # No shell requested: split the command with ``shlex`` and run it
             # directly, so shell metacharacters in watched paths cannot be
             # interpreted without the user asking for a shell.
-            argv = shlex.split(command, posix=not platform.is_windows())
             if platform.is_windows():
-                argv = [_strip_quoting_marks(token) for token in argv]
+                argv = _split_windows_command(self.shell_command, {**context, **raw_paths})
+            else:
+                argv = shlex.split(command)
             self.process = subprocess.Popen(argv, shell=False, cwd=self.cwd)
         if self.wait_for_process:
             self.process.wait()
