@@ -132,6 +132,53 @@ def test_observer_delivers_created_events(tmp_path, generate_full_events):
         assert not observer._inotify_fd.is_alive()  # noqa: SLF001
 
 
+def test_recursive_watch_keeps_directory_moved_into_new_parent(tmp_path):
+    """Keep a recursive watch when a watched directory moves into a new parent."""
+    started = Event()
+    move_completed = Event()
+    moved_directory_seen = Event()
+    start_marker = tmp_path / "start-marker"
+    move_marker = tmp_path / "move-marker"
+    source = tmp_path / "a" / "doc"
+    destination_parent = tmp_path / "b"
+    destination = destination_parent / "doc"
+    later_file = destination / "later.md"
+
+    class Handler(FileSystemEventHandler):
+        def on_created(self, event):
+            if event.src_path == str(start_marker):
+                started.set()
+            elif event.src_path == str(move_marker):
+                move_completed.set()
+            elif event.src_path == str(later_file):
+                moved_directory_seen.set()
+
+    source.mkdir(parents=True)
+    (source / "index.md").write_text("initial")
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), tmp_path, recursive=True)
+        observer.start()
+        start_marker.touch()
+        assert started.wait(2), "The recursive watch did not start"
+
+        # Queue the creation and the move together. The recursive walk that
+        # handles b's IN_CREATE can encounter doc before the IN_MOVED_TO event
+        # is dispatched from a different inotify callback.
+        destination_parent.mkdir()
+        source.rename(destination)
+        move_marker.touch()
+        assert move_completed.wait(2), "The move did not reach the watched root"
+
+        later_file.touch()
+        assert moved_directory_seen.wait(2), "The moved directory stopped delivering events"
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        assert not observer.is_alive()
+
+
 @pytest.mark.parametrize("recursive", [True, False])
 @pytest.mark.parametrize("running", [True, False])
 def test_missing_root_raises_and_can_be_retried(tmp_path, recursive, running):

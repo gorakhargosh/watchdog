@@ -477,7 +477,17 @@ class InotifyWatchGroup(WatchCallback):
         if (existing := self._tree.find_node_by_path(path)) is not None and existing.wd != _INVALID_WD:
             return
         try:
-            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id)
+            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id, idempotent=True)
+            existing = self._tree.nodes_by_wd.get(wd)
+            if existing is not None:
+                existing_path = self._tree.path_of_node(existing)
+                if existing_path is not None and existing_path != path:
+                    # A recursive walk can discover a directory that was already
+                    # watched at its old path while the IN_MOVED_TO event is
+                    # still queued. Move the existing node now: the source event
+                    # can be dispatched by another inotify callback later.
+                    self._move_watches(existing_path, path)
+                return
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
