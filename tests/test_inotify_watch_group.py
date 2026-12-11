@@ -264,7 +264,7 @@ def test_move_to_reconciles_renamed_directory_without_source_watch(p):
         def __init__(self) -> None:
             self.next_wd = 0
 
-        def add_callback(self, path, mask, callback, id_):
+        def add_callback(self, path, mask, callback, id_, **kwargs):
             if not os.path.isdir(path):
                 raise FileNotFoundError(path)
             self.next_wd += 1
@@ -334,7 +334,7 @@ class FakeKernelInotifyFD:
         self.masks[path] = Mask(self.masks[path] | mask)  # IN_MASK_ADD: never takes events away from the watch
         return wd
 
-    def add_callback(self, path: bytes, mask: Mask, callback: object, id_: object) -> int:
+    def add_callback(self, path: bytes, mask: Mask, callback: object, id_: object, **kwargs) -> int:
         self.added.append(path)
         wd = self._watch(path)
         self.masks[path] = mask  # inotify_add_watch replaces the mask of an existing watch
@@ -413,7 +413,7 @@ def test_vanishing_descendant(p):
     class FakeFD:
         next_wd = 0
 
-        def add_callback(self, path: bytes, mask, callback, id_):
+        def add_callback(self, path: bytes, mask, callback, id_, **kwargs):
             if path == vanishing:
                 raise FileNotFoundError(path)
             self.next_wd += 1
@@ -436,7 +436,7 @@ def test_chained_renames(p):
     class FakeFD:
         next_wd = 0
 
-        def add_callback(self, path: bytes, mask, callback, id_):
+        def add_callback(self, path: bytes, mask, callback, id_, **kwargs):
             self.next_wd += 1
             return self.next_wd
 
