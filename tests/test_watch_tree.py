@@ -50,9 +50,10 @@ def test_tree_detach(watch_root: bytes, op: str) -> None:
     assert a_node is not None
 
     if op == "subtree":
-        sub_paths, wds = tree.detach_subtree(a_node, a_path)
+        sub_paths, wds, files = tree.detach_subtree(a_node, a_path)
         assert sub_paths == [nested]
         assert set(wds) == {2, 3}
+        assert files == []
         assert tree.resolve_path(2) is None
     elif op == "remove_wd":
         tree.remove_wd(4)
@@ -64,3 +65,29 @@ def test_tree_detach(watch_root: bytes, op: str) -> None:
         assert new_node is not None
         assert new_node is not a_node
         assert tree.resolve_path(5) == a_path
+
+
+def test_detach_subtree_reports_tracked_files(watch_root: bytes) -> None:
+    tree: WatchTree[int] = WatchTree(watch_root)
+    tree.insert_node(watch_root, 1)
+    a_path = os.path.join(watch_root, b"a")
+    a_node = tree.insert_node(a_path, 2)
+    nested = os.path.join(a_path, b"nested")
+    tree.insert_node(nested, 3)
+    assert a_node is not None
+
+    tree.add_file(watch_root, b"root.txt")
+    tree.add_file(a_path, b"a.txt")
+    tree.add_file(a_path, b"gone.txt")
+    tree.remove_file(a_path, b"gone.txt")
+    tree.add_file(nested, b"nested.txt")
+
+    sub_paths, wds, files = tree.detach_subtree(a_node, a_path)
+
+    assert sub_paths == [nested]
+    assert set(wds) == {2, 3}
+    assert set(files) == {os.path.join(a_path, b"a.txt"), os.path.join(nested, b"nested.txt")}
+    # Files of the surviving part of the tree are untouched.
+    root_node = tree.find_node_by_path(watch_root)
+    assert root_node is not None
+    assert root_node.files == {b"root.txt"}
