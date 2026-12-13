@@ -509,3 +509,97 @@ def test_tree_intermediate_placeholder_and_pruning(p: P) -> None:
     inotify._remove_watch_internally(WatchDescriptor(42))  # noqa: SLF001
     assert inotify._tree.find_node_by_path(p("root", "a").encode()) is None  # noqa: SLF001
     inotify.deactivate()
+
+
+def wait_for_event(inotify: InotifyWatchGroup, expected_path: str, expected_kind: Mask) -> PathedInotifyEvent:
+    while True:
+        event = inotify.read_event()
+        if (
+            isinstance(event, PathedInotifyEvent)
+            and event.path == expected_path.encode()
+            and event.ev.mask & expected_kind
+        ):
+            return event
+
+
+@pytest.mark.timeout(5)
+def test_symlinked_root_recursive_default(p):
+    # Regression test for #353: with follow_symlink=False (the default), a
+    # recursive watch on a symlinked root must still discover directories
+    # created in the target after the watch starts.
+    mkdir(p("dir"))
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode(), recursive=True)
+    mkdir(p("dir", "newdir"))
+    wait_for_event(inotify, p("symdir", "newdir"), InotifyConstants.IN_CREATE)
+
+    # The new directory is watched too, under the symlink prefix.
+    touch(p("dir", "newdir", "file"))
+    wait_for_event(inotify, p("symdir", "newdir", "file"), InotifyConstants.IN_CLOSE_WRITE)
+    inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_symlinked_root_nonrecursive_default(p):
+    mkdir(p("dir"))
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode())
+    touch(p("dir", "file"))
+    wait_for_event(inotify, p("symdir", "file"), InotifyConstants.IN_CREATE)
+
+    mkdir(p("dir", "newdir"))
+    wait_for_event(inotify, p("symdir", "newdir"), InotifyConstants.IN_CREATE)
+    # Non-recursive: the new directory itself is not watched.
+    assert p("symdir", "newdir").encode() not in inotify._active_callbacks_by_path  # noqa: SLF001
+    inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_symlinked_root_inner_symlink_not_followed_by_default(p):
+    # Only the scheduled root is followed implicitly; symlinks inside the
+    # tree still honour follow_symlink=False.
+    mkdir(p("dir"))
+    mkdir(p("elsewhere"))
+    symlink(p("elsewhere"), p("dir", "inner"), target_is_directory=True)
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode(), recursive=True)
+    assert p("symdir", "inner").encode() not in inotify._active_callbacks_by_path  # noqa: SLF001
+
+    touch(p("elsewhere", "hidden"))
+    touch(p("dir", "sentinel"))
+    seen = []
+    while True:
+        event = inotify.read_event()
+        if isinstance(event, PathedInotifyEvent):
+            seen.append(event.path)
+            if event.path == p("symdir", "sentinel").encode() and event.ev.mask & InotifyConstants.IN_CLOSE_WRITE:
+                break
+    assert p("symdir", "inner", "hidden").encode() not in seen
+    inotify.deactivate()
+
+
+def test_symlinked_root_mask_strips_dont_follow_only_for_root(p):
+    masks: dict[bytes, Mask] = {}
+
+    class FakeFD:
+        next_wd = 0
+
+        def add_callback(self, path: bytes, mask, callback, id_):
+            self.next_wd += 1
+            masks[path] = mask
+            return self.next_wd
+
+        def remove_callbacks(self, callbacks) -> None:
+            pass
+
+    mkdir(p("dir", "sub"), parents=True)
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+    inotify = InotifyWatchGroup(
+        cast("InotifyFD", FakeFD()), p("symdir").encode(), is_recursive=True, event_mask=WATCHDOG_ALL_EVENTS
+    )
+    assert not masks[p("symdir").encode()] & InotifyConstants.IN_DONT_FOLLOW
+    assert masks[p("symdir", "sub").encode()] & InotifyConstants.IN_DONT_FOLLOW
+    inotify.deactivate()
