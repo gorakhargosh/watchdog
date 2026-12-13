@@ -691,4 +691,3 @@ def test_queue_overflow_keeps_kernel_watches(p):
     touch(p("root", "dir7", "after"))
     wait_for_event(inotify, p("root", "dir7", "after"), InotifyConstants.IN_CREATE)
     inotify.deactivate()
-    inotify.deactivate()
