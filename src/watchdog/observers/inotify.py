@@ -117,7 +117,7 @@ from watchdog.utils.flush import wait_for_flush
 from watchdog.utils.watch_tree import INVALID_WATCH_DESCRIPTOR, DirNode, WatchTree
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from watchdog.events import FileSystemEventCtor
@@ -247,19 +247,23 @@ class InotifyWatchGroup(WatchCallback):
             self._remove_watch_internally(wd)
 
     def on_queue_overflow(self) -> None:
-        """Rebuild recursive watches after the kernel drops events."""
+        """Reconcile recursive watches with the tree after the kernel drops events.
+
+        An overflow loses events, not watches, so the watches are reconciled in place rather than
+        removed and added again. Removing every watch queues an ``IN_IGNORED`` event per directory:
+        on a tree with more directories than ``fs.inotify.max_queued_events`` that overflows the
+        queue again, and each overflow would start another rebuild.
+        """
         with self._lock:
             if not self.is_active:
                 return
             if not self.is_recursive:
                 return
             logger.warning("Inotify queue overflowed; reconciling recursive watches below %r", self.path)
-            self._remove_callbacks(self._tree.watch_descriptors())
-            self._tree.root = None
             try:
-                self._add_all_callbacks(self.path)
+                self._reconcile_callbacks()
             except OSError:
-                logger.exception("Unable to rebuild recursive inotify watches below %r", self.path)
+                logger.exception("Unable to reconcile recursive inotify watches below %r", self.path)
 
     def on_event(self, event: InotifyEvent) -> None:
         """called for every event for each watch this callback is registered at."""
@@ -457,15 +461,50 @@ class InotifyWatchGroup(WatchCallback):
         :param path:
             Path to monitor
         """
+        for watch_path in self._paths_to_watch(path):
+            self._add_callback(watch_path)
+
+    def _paths_to_watch(self, path: bytes) -> Iterator[bytes]:
+        """Yield ``path`` and, when watching recursively, every directory below it."""
         is_dir = os.path.isdir(path)
-        self._add_callback(path)
+        yield path
         if is_dir and self.is_recursive:
             for root, dirnames, _ in os.walk(path, followlinks=self.follow_symlink):
                 for dirname in dirnames:
                     full_path = os.path.join(root, dirname)
                     if not self.follow_symlink and os.path.islink(full_path):
                         continue
-                    self._add_callback(full_path)
+                    yield full_path
+
+    def _reconcile_callbacks(self) -> None:
+        """Match the watches to the tree without touching the ones that are still right.
+
+        ``inotify_add_watch`` on a watched directory returns its existing descriptor, so probing
+        each watched path shows which descriptors are still the kernel's. A watch whose path is
+        gone, or now holds another directory (deleted and created again while events were lost),
+        is removed. The walk then adds the directories that have no watch, and removes the
+        watches the walk no longer finds.
+        """
+        kept: dict[bytes, WatchDescriptor] = {}
+        stale: list[WatchDescriptor] = []
+        for path, wd in self._active_callbacks_by_path.items():
+            try:
+                if self._inotify_fd.watch_descriptor_for(path, self.event_mask) == wd:
+                    kept[path] = wd
+                    continue
+            except OSError:
+                if path == self.path:
+                    raise
+            stale.append(wd)
+        if stale:
+            self._remove_callbacks(stale)
+        present = set()
+        for path in self._paths_to_watch(self.path):
+            present.add(path)
+            self._add_callback(path)  # a no-op for a directory that is still watched
+        gone = [wd for path, wd in kept.items() if path not in present]
+        if gone:
+            self._remove_callbacks(gone)
 
     def _add_callback(self, path: bytes) -> None:
         """Adds a callback for the given path to monitor events specified by the
