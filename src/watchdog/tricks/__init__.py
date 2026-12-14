@@ -29,12 +29,14 @@ import contextlib
 import functools
 import logging
 import os
+import re
 import shlex
 import signal
 import subprocess
 import sys
 import threading
 import time
+from string import Template
 from typing import TYPE_CHECKING
 
 from watchdog.events import (
@@ -75,6 +77,65 @@ def _decode_raw_path(path: str | bytes) -> str:
     if isinstance(path, bytes):
         return path.decode(sys.getfilesystemencoding(), errors="replace")
     return path
+
+
+_PLACEHOLDER_TOKEN_RE = re.compile(r"\$\{?(watch_src_path|watch_dest_path|watch_event_type|watch_object)\}?")
+_QUOTED_PLACEHOLDER_RE = re.compile(r"([\"'])\$\{?(watch_src_path|watch_dest_path|watch_event_type|watch_object)\}?\1")
+
+
+def _substitute_argv(argv: list[str], context: dict[str, str]) -> list[str]:
+    """Substitute placeholders into already-split argv tokens.
+
+    Substituting after ``shlex.split()`` keeps each value inside the token
+    it was written in: a quoted placeholder (``"${watch_src_path}"``) does
+    not gain literal quote characters, a path containing spaces stays a
+    single argument, and shell metacharacters in paths are never parsed.
+    A token that is a single placeholder with an empty value (for instance
+    ``${watch_dest_path}`` on a non-moved event) is dropped instead of
+    becoming an empty argument.
+    """
+    substituted = []
+    for token in argv:
+        value = Template(token).safe_substitute(**context)
+        match = _PLACEHOLDER_TOKEN_RE.fullmatch(token)
+        if not value and match is not None and not context[match.group(1)]:
+            continue
+        substituted.append(value)
+    return substituted
+
+
+def _quote_for_shell(value: str) -> str:
+    """Quote a substituted value for a shell command string."""
+    if platform.is_windows():
+        return '"' + value.replace('"', "") + '"' if value else ""
+    return shlex.quote(value)
+
+
+def _substitute_for_shell(command: str, context: dict[str, str]) -> str:
+    """Substitute placeholders into a shell command string.
+
+    Values are quoted so the shell treats each as one word. A placeholder
+    the command already quotes (``"${watch_src_path}"``) is replaced by
+    the quoted value directly, so quoting is not applied twice.
+    """
+    command = _QUOTED_PLACEHOLDER_RE.sub(lambda match: _quote_for_shell(context[match.group(2)]), command)
+    quoted = {name: _quote_for_shell(value) for name, value in context.items()}
+    return Template(command).safe_substitute(**quoted)
+
+
+def _unquote_placeholder_tokens(argv: list[str]) -> list[str]:
+    """Remove quoting marks around placeholders in Windows argv tokens.
+
+    ``shlex.split(posix=False)`` keeps the quotes the command was written
+    with. A quoted placeholder must lose them before substitution, both
+    as a whole token (``"${watch_src_path}"``) and embedded in one
+    (``--file="${watch_src_path}"``), so the substituted path does not
+    carry literal quote characters into the argument.
+    """
+    return [
+        _QUOTED_PLACEHOLDER_RE.sub(lambda match: f"${{{match.group(2)}}}", _strip_quoting_marks(token))
+        for token in argv
+    ]
 
 
 class Trick(PatternMatchingEventHandler):
@@ -165,8 +226,6 @@ class ShellCommandTrick(Trick):
             # FIXME: see issue #949, and find a way to better handle that scenario
             return
 
-        from string import Template
-
         if self.drop_during_process and self.is_process_running():
             return
 
@@ -183,30 +242,17 @@ class ShellCommandTrick(Trick):
                 sys.stdout.write(f"{event.event_type} {object_type} {src_path}\n")
             return
 
-        # Quote substituted paths so that spaces and shell metacharacters in
-        # file names stay intact.
-        if platform.is_windows():
-            # ``shlex.split(posix=False)`` preserves backslashes in Windows
-            # paths, but it still splits on spaces. Wrap the path in double
-            # quotes (the ``_strip_quoting_marks`` pass below removes them) so
-            # paths containing spaces arrive as a single argument.
-            src_path = '"' + src_path.replace('"', "") + '"'
-            dest_path = '"' + dest_path.replace('"', "") + '"' if dest_path else ""
-        else:
-            src_path = shlex.quote(src_path)
-            dest_path = shlex.quote(dest_path)
-
         context = {
             "watch_src_path": src_path,
             "watch_dest_path": dest_path,
             "watch_event_type": event.event_type,
             "watch_object": object_type,
         }
-        command = Template(self.shell_command).safe_substitute(**context)
 
         if self.shell_executable:
             # The caller explicitly asked for a shell: honor ``shell_executable``
             # and interpret the command (including shell operators) with it.
+            command = _substitute_for_shell(self.shell_command, context)
             self.process = subprocess.Popen(
                 command,
                 shell=True,
@@ -214,12 +260,17 @@ class ShellCommandTrick(Trick):
                 cwd=self.cwd,
             )
         else:
-            # No shell requested: split the command with ``shlex`` and run it
-            # directly, so shell metacharacters in watched paths cannot be
-            # interpreted without the user asking for a shell.
-            argv = shlex.split(command, posix=not platform.is_windows())
+            # No shell requested: split the command with ``shlex`` first and
+            # substitute into the resulting tokens, so shell metacharacters
+            # in watched paths cannot be interpreted without the user asking
+            # for a shell and quoted placeholders stay intact. On Windows,
+            # ``shlex.split(posix=False)`` preserves backslashes and the
+            # substituted path stays a single argv element, which
+            # ``subprocess`` quotes for ``CreateProcess`` as needed.
+            argv = shlex.split(self.shell_command, posix=not platform.is_windows())
             if platform.is_windows():
-                argv = [_strip_quoting_marks(token) for token in argv]
+                argv = _unquote_placeholder_tokens(argv)
+            argv = _substitute_argv(argv, context)
             self.process = subprocess.Popen(argv, shell=False, cwd=self.cwd)
         if self.wait_for_process:
             self.process.wait()
