@@ -303,6 +303,53 @@ def test_shell_command_path_with_spaces_is_single_argument(tmpdir):
     assert output.read() == src_path
 
 
+@pytest.mark.skipif(
+    platform.is_windows(),
+    reason="POSIX-specific: tests quoted placeholder handling",
+)
+def test_shell_command_quoted_placeholder_is_single_argument(tmpdir):
+    # The documented form --command='echo "${watch_src_path}"' must not
+    # pass literal quote characters in the argument.
+    output = tmpdir.join("arg.txt")
+    src_path = str(tmpdir.join("file with spaces.txt"))
+    command = f"{sys.executable} -c \"import sys; open('{output}', 'w').write(sys.argv[1])\" \"${{watch_src_path}}\""
+    trick = ShellCommandTrick(command, wait_for_process=True)
+    trick.on_any_event(FileModifiedEvent(src_path))
+    assert output.read() == src_path
+
+
+def test_shell_command_empty_dest_placeholder_is_dropped():
+    # ${watch_dest_path} is empty on non-moved events: it must not become
+    # an empty argument.
+    with patch("subprocess.Popen") as mocked_popen:
+        trick = ShellCommandTrick("echo ${watch_dest_path} done", wait_for_process=True)
+        trick.on_any_event(FileModifiedEvent("foo/bar.baz"))
+        mocked_popen.assert_called_once_with(["echo", "done"], shell=False, cwd=None)
+
+
+def test_shell_command_embedded_placeholder_stays_one_argument():
+    with patch("subprocess.Popen") as mocked_popen:
+        trick = ShellCommandTrick("tool --file=${watch_src_path}", wait_for_process=True)
+        trick.on_any_event(FileModifiedEvent("foo/file with spaces.txt"))
+        mocked_popen.assert_called_once_with(
+            ["tool", "--file=foo/file with spaces.txt"],
+            shell=False,
+            cwd=None,
+        )
+
+
+def test_shell_command_shell_executable_quoted_placeholder():
+    with patch("subprocess.Popen") as mocked_popen:
+        trick = ShellCommandTrick(
+            'echo "${watch_src_path}"',
+            wait_for_process=True,
+            shell_executable="/bin/bash",
+        )
+        trick.on_any_event(FileModifiedEvent("foo/file with spaces.txt"))
+        expected = 'echo "foo/file with spaces.txt"' if platform.is_windows() else "echo 'foo/file with spaces.txt'"
+        mocked_popen.assert_called_once_with(expected, shell=True, executable="/bin/bash", cwd=None)
+
+
 def test_auto_restart_not_happening_on_file_opened_event(tmpdir, capfd):
     # FIXME: see issue #949, and find a way to better handle that scenario
     script = make_dummy_script(tmpdir, n=10)
