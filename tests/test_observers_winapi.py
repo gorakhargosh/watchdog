@@ -125,9 +125,10 @@ def test___init__(event_queue, emitter):
         except Empty:
             break
         else:
-            if event.event_type == "modified":
+            if event.event_type == "modified" or event == DirAttribEvent(p("todir")):
                 # On Windows can get one or two modified events.  Ignore
                 # them to make test more deterministic.
+                # Windows can emit an extra metadata change for the rename target.
                 continue
             got.add(event)
 
