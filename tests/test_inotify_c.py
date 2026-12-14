@@ -84,68 +84,61 @@ def test_inotify_fd_instances_are_independent() -> None:
 
 
 def test_import_with_exhausted_inotify_instances() -> None:
+    # Simulate kernel EMFILE via ctypes in an isolated subprocess rather than
+    # draining the user's real fs.inotify.max_user_instances limit, which races
+    # with parallel pytest-xdist workers sharing the same UID.
     code = """
 import ctypes
 import errno
-import os
-import resource
-import sys
 
-libc = ctypes.CDLL(None, use_errno=True)
-inotify_init = libc.inotify_init
-inotify_init.argtypes = []
-inotify_init.restype = ctypes.c_int
+calls = 0
+orig_cfunctype = ctypes.CFUNCTYPE
 
-# Keep descriptors available for imports and bound resource use on hosts with
-# unusually high inotify limits.
-soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-max_attempts = 16384
-if soft_limit != resource.RLIM_INFINITY:
-    max_attempts = min(max_attempts, max(0, soft_limit - 64))
+def fake_cfunctype(*args, **kwargs):
+    factory = orig_cfunctype(*args, **kwargs)
 
-fds = []
+    def wrapper(*wargs, **wkwargs):
+        if wargs and isinstance(wargs[0], tuple) and wargs[0] and wargs[0][0] in {"inotify_init", "inotify_init1"}:
+            def fail_inotify_init():
+                global calls
+                calls += 1
+                ctypes.set_errno(errno.EMFILE)
+                ctypes.get_errno = lambda: errno.EMFILE
+                return -1
+
+            return fail_inotify_init
+        return factory(*wargs, **wkwargs)
+
+    return wrapper
+
+ctypes.CFUNCTYPE = fake_cfunctype
+
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers.polling import PollingObserver
+import watchdog.observers
+from watchdog.observers.inotify import InotifyObserver
+from watchdog.observers.inotify_c import InotifyFD
+
+assert watchdog.observers.Observer is InotifyObserver
+assert InotifyFD._instance is None
+assert calls == 0
+assert not PollingObserver().is_alive()
+assert calls == 0
 try:
-    for _ in range(max_attempts):
-        fd = inotify_init()
-        if fd == -1:
-            error = ctypes.get_errno()
-            if error != errno.EMFILE:
-                print(f"SKIP: inotify_init failed with errno {error}")
-                sys.exit(77)
-            break
-        fds.append(fd)
-    else:
-        print("SKIP: could not exhaust inotify instances with descriptors reserved for imports")
-        sys.exit(77)
-
-    from watchdog.events import FileSystemEventHandler
-    from watchdog.observers.polling import PollingObserver
-    import watchdog.observers
-    from watchdog.observers.inotify import InotifyObserver
-    from watchdog.observers.inotify_c import InotifyFD
-
-    assert watchdog.observers.Observer is InotifyObserver
-    assert InotifyFD._instance is None
-    assert not PollingObserver().is_alive()
-    try:
-        InotifyObserver().schedule(FileSystemEventHandler(), ".")
-    except OSError as error:
-        assert error.errno == errno.EMFILE, error
-        assert "inotify instance limit reached" in str(error), error
-    else:
-        raise AssertionError("InotifyObserver.schedule did not raise OSError")
-    print("imports succeeded; InotifyObserver.schedule raised EMFILE")
-finally:
-    for fd in fds:
-        os.close(fd)
+    InotifyObserver().schedule(FileSystemEventHandler(), ".")
+except OSError as error:
+    assert error.errno == errno.EMFILE, error
+    assert "inotify instance limit reached" in str(error), error
+else:
+    raise AssertionError("InotifyObserver.schedule did not raise OSError")
+assert calls == 1
+print("imports succeeded; InotifyObserver.schedule raised EMFILE")
 """
     # Propagate pytest's source path when watchdog is not installed.
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     result = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False, timeout=30
     )
-    if result.returncode == 77 and result.stdout.startswith("SKIP: "):
-        pytest.skip(result.stdout.strip())
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert result.stdout.strip() == "imports succeeded; InotifyObserver.schedule raised EMFILE"
 
@@ -478,18 +471,21 @@ def test_select_fd(helper: Helper, p: P, event_queue: TestEventQueue, start_watc
 def test_add_callback_warn_on_duplicate(tmp_path: Path) -> None:
     path = os.fsencode(tmp_path)
     inotify_fd = InotifyFD()
-    args = (path, InotifyConstants.IN_ACCESS, Callback(), CallbackId(1))
+    try:
+        args = (path, InotifyConstants.IN_ACCESS, Callback(), CallbackId(1))
 
-    # First call is OK
-    inotify_fd.add_callback(*args)
-
-    # The second must fire a warning
-    error = (
-        f"Callback with id '{args[-1]}' already exists for watch <Watch: wd={args[-1]}, mask=IN_ACCESS,"
-        f" _initial_creation_path={args[0]}>, it will be overwritten."
-    )
-    with pytest.warns(RuntimeWarning, match=error):
+        # First call is OK
         inotify_fd.add_callback(*args)
+
+        # The second must fire a warning
+        error = (
+            f"Callback with id '{args[-1]}' already exists for watch <Watch: wd={args[-1]}, mask=IN_ACCESS,"
+            f" _initial_creation_path={args[0]}>, it will be overwritten."
+        )
+        with pytest.warns(RuntimeWarning, match=error):
+            inotify_fd.add_callback(*args)
+    finally:
+        inotify_fd._close_resources()  # noqa: SLF001
 
 
 def test_add_callback_eacces_does_not_register_watch(tmp_path: Path) -> None:
