@@ -476,6 +476,20 @@ class InotifyWatchGroup(WatchCallback):
                         continue
                     yield full_path
 
+    def _mask_for_path(self, path: bytes) -> Mask:
+        """The event mask to register (or probe) a watch on ``path`` with.
+
+        The explicitly scheduled root is always followed, even when
+        follow_symlink is False: watching the symlink inode itself
+        (IN_DONT_FOLLOW) would never report entries created in the target
+        directory, so new subdirectories would go undiscovered. Symlinks
+        below the root keep honouring follow_symlink, and event paths keep
+        the symlink prefix via the watch tree.
+        """
+        if path == self.path and os.path.islink(path) and os.path.isdir(path):
+            return Mask(self.event_mask & ~InotifyConstants.IN_DONT_FOLLOW)
+        return self.event_mask
+
     def _reconcile_callbacks(self) -> None:
         """Match the watches to the tree without touching the ones that are still right.
 
@@ -489,7 +503,7 @@ class InotifyWatchGroup(WatchCallback):
         stale: list[WatchDescriptor] = []
         for path, wd in self._active_callbacks_by_path.items():
             try:
-                if self._inotify_fd.watch_descriptor_for(path, self.event_mask) == wd:
+                if self._inotify_fd.watch_descriptor_for(path, self._mask_for_path(path)) == wd:
                     kept[path] = wd
                     continue
             except OSError:
@@ -515,8 +529,9 @@ class InotifyWatchGroup(WatchCallback):
         """
         if (existing := self._tree.find_node_by_path(path)) is not None and existing.wd != _INVALID_WD:
             return
+        event_mask = self._mask_for_path(path)
         try:
-            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id)
+            wd = self._inotify_fd.add_callback(path, event_mask, self._callback, self._id)
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
