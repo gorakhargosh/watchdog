@@ -297,6 +297,7 @@ def test_late_double_deletion(helper: Helper, p: P, event_queue: TestEventQueue,
     [
         (errno.ENOSPC, "inotify watch limit reached"),
         (errno.EMFILE, "inotify instance limit reached"),
+        (errno.EACCES, "Permission denied"),
         (errno.ENOENT, "No such file or directory"),
         (-1, "error"),
     ],
@@ -489,6 +490,20 @@ def test_add_callback_warn_on_duplicate(tmp_path: Path) -> None:
     )
     with pytest.warns(RuntimeWarning, match=error):
         inotify_fd.add_callback(*args)
+
+
+def test_add_callback_eacces_does_not_register_watch(tmp_path: Path) -> None:
+    inotify_fd = InotifyFD()
+    try:
+        with (
+            patch("watchdog.observers.inotify_c.inotify_add_watch", return_value=-1),
+            patch.object(ctypes, "get_errno", return_value=errno.EACCES),
+            pytest.raises(PermissionError),
+        ):
+            inotify_fd.add_callback(os.fsencode(tmp_path), InotifyConstants.IN_ACCESS, Callback(), CallbackId(1))
+        assert not inotify_fd._watch_for_wd  # noqa: SLF001
+    finally:
+        inotify_fd._close_resources()  # noqa: SLF001
 
 
 def test_raw_queue_fifo() -> None:
