@@ -658,6 +658,29 @@ def test_symlinked_root_mask_strips_dont_follow_only_for_root(p):
 
 
 @pytest.mark.timeout(5)
+def test_queue_overflow_keeps_symlinked_root_watch(p):
+    # After a queue overflow, _reconcile_callbacks probes each watch with
+    # watch_descriptor_for(). The probe must use the same mask the watch was
+    # registered with: probing the symlinked root with IN_DONT_FOLLOW would
+    # return the symlink inode's descriptor, mark the root watch stale, and
+    # remove/re-add it (queueing IN_IGNORED) instead of keeping it.
+    mkdir(p("dir"))
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode(), recursive=True)
+    root_wd = inotify._active_callbacks_by_path[p("symdir").encode()]  # noqa: SLF001
+
+    # Created while events were lost; the reconcile walk must discover it.
+    mkdir(p("dir", "newdir"))
+    inotify.on_queue_overflow()
+
+    assert inotify._active_callbacks_by_path[p("symdir").encode()] == root_wd  # noqa: SLF001
+    touch(p("dir", "newdir", "file"))
+    wait_for_event(inotify, p("symdir", "newdir", "file"), InotifyConstants.IN_CLOSE_WRITE)
+    inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
 def test_queue_overflow_keeps_the_events_another_watch_group_asked_for(p):
     # Watch groups on one InotifyFD share the kernel's watch of a directory, and with it one mask.
     # Probing the watches of a group that asked for fewer events must not take events away from the other.
