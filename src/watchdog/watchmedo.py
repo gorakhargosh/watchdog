@@ -130,15 +130,21 @@ def path_split(pathname_spec: str, *, separator: str = os.pathsep) -> list[str]:
     return pathname_spec.split(separator)
 
 
-def add_to_sys_path(pathnames: list[str], *, index: int = 0) -> None:
+def add_to_sys_path(pathnames: list[str] | str, *, index: int = 0) -> None:
     """Adds specified paths at specified index into the sys.path list.
 
     :param paths:
-        A list of paths to add to the sys.path
+        A list of paths to add to the sys.path, or a single string of paths
+        separated by the OS path separator (as accepted by ``--python-path``
+        and by a string ``python-path`` value in a tricks file).
     :param index:
         (Default 0) The index in the sys.path list where the paths will be
         added.
     """
+    if isinstance(pathnames, str):
+        # A string is a path specification, not an iterable of paths:
+        # iterating it directly would insert its characters into sys.path.
+        pathnames = path_split(pathnames)
     for pathname in pathnames[::-1]:
         sys.path.insert(index, pathname)
 
@@ -305,6 +311,10 @@ def tricks_from(args: Namespace) -> None:
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), tricks_file)
 
         config = load_config(tricks_file)
+
+        if not isinstance(config, dict):
+            error = f"Invalid tricks file {tricks_file!r}: expected a mapping."
+            raise TypeError(error)
 
         try:
             tricks = config[CONFIG_KEY_TRICKS]
