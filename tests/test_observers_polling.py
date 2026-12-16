@@ -213,6 +213,66 @@ def test_transient_error_in_subdirectory(p, event_queue):
         emitter.join(5)
 
 
+@pytest.mark.parametrize("fail_directory", [False, True])
+def test_transient_child_stat_error(p, event_queue, caplog, fail_directory):
+    mkdir(p("sub"))
+    leaf = p("sub", "file")
+    touch(leaf)
+    touch(p("sibling"))
+    target = p("sub") if fail_directory else leaf
+    outage = False
+
+    def flaky_stat(path):
+        if outage and path == target:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        return os.stat(path)
+
+    emitter = Emitter(event_queue, ObservedWatch(p(), recursive=True), stat=flaky_stat)
+    emitter.on_thread_start()
+    outage = True
+    emitter.queue_events(0)
+    assert event_queue.empty()
+
+    with open(leaf, "wb") as f:
+        f.write(b"changed")
+    rm(p("sibling"))
+    emitter.queue_events(0)
+    assert event_queue.empty()
+    warnings = [r for r in caplog.records if r.name == "watchdog.observers.polling" and r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+    outage = False
+    emitter.queue_events(0)
+    events = []
+    while not event_queue.empty():
+        event, _ = event_queue.get_nowait()
+        if not isinstance(event, DirModifiedEvent):
+            events.append(event)
+    assert sorted(events, key=lambda event: event.event_type) == [
+        FileDeletedEvent(p("sibling")),
+        FileModifiedEvent(leaf),
+    ]
+    emitter.queue_events(0)
+    assert event_queue.empty()
+
+
+def test_child_disappears_between_listdir_and_stat(p, event_queue):
+    touch(p("file"))
+    remove = False
+
+    def racing_stat(path):
+        if remove and path == p("file"):
+            os.unlink(path)
+        return os.stat(path)
+
+    emitter = Emitter(event_queue, ObservedWatch(p(), recursive=True), stat=racing_stat)
+    emitter.on_thread_start()
+    remove = True
+    emitter.queue_events(0)
+    assert event_queue.get_nowait()[0] == FileDeletedEvent(p("file"))
+    assert emitter.should_keep_running()
+
+
 @pytest.mark.flaky(max_runs=3, min_passes=1)
 def test_delete_watched_dir(p, event_queue, emitter):
     rm(p(), recursive=True)
