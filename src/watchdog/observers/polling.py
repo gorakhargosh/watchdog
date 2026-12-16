@@ -76,6 +76,8 @@ class PollingEmitter(EventEmitter):
             recursive=self.watch.is_recursive,
             stat=stat,
             listdir=listdir,
+            # Retry only once we have a previous snapshot to diff against.
+            _raise_on_transient_stat_error=not isinstance(self._snapshot, EmptyDirectorySnapshot),
         )
 
     def on_thread_start(self) -> None:
