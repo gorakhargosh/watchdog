@@ -578,7 +578,8 @@ class PathMatchingEventHandler(FileSystemEventHandler):
 class PatternMatchingEventHandler(PathMatchingEventHandler):
     """Matches given patterns with file paths associated with occurring events.
     Uses pathlib's `PurePath.full_match()` method. `patterns` and `ignore_patterns`
-    are expected to be a list of strings following standard glob syntax.
+    are expected to be a list of strings following standard glob syntax;
+    a single pattern may also be given as a plain string.
 
     Patterns follow standard glob semantics where ``*`` matches any characters,
     ``?`` matches a single character, and ``[...]`` denotes a character class.
@@ -604,8 +605,8 @@ class PatternMatchingEventHandler(PathMatchingEventHandler):
     def __init__(
         self,
         *,
-        patterns: list[str] | None = None,
-        ignore_patterns: list[str] | None = None,
+        patterns: list[str] | str | None = None,
+        ignore_patterns: list[str] | str | None = None,
         ignore_directories: bool = False,
         case_sensitive: bool = False,
         ignore_policy: IgnorePolicy | Literal["any", "all"] = IgnorePolicy.ANY,
@@ -616,8 +617,12 @@ class PatternMatchingEventHandler(PathMatchingEventHandler):
             ignore_policy=ignore_policy,
         )
 
-        self._patterns = patterns
-        self._ignore_patterns = ignore_patterns
+        # A single pattern may be given as a plain string, as with
+        # RegexMatchingEventHandler's regexes: without this, the string
+        # would be iterated character by character and each character
+        # treated as a separate pattern.
+        self._patterns = [patterns] if isinstance(patterns, str) else patterns
+        self._ignore_patterns = [ignore_patterns] if isinstance(ignore_patterns, str) else ignore_patterns
         self._validate_rules()
 
     @property
