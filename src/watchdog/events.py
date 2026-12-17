@@ -109,10 +109,13 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+from watchdog.utils.errors import ExceptionSource
 from watchdog.utils.patterns import match_any_paths
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    from watchdog.observers.api import ObservedWatch
 
 EVENT_TYPE_MOVED = "moved"
 EVENT_TYPE_DELETED = "deleted"
@@ -317,20 +320,51 @@ class FileSystemEventHandler:
             self.on_any_event(event)
             getattr(self, f"on_{event.event_type}")(event)
         except Exception as exc:
+            # Dispatch errors are isolated to this event and the observer keeps
+            # running, so default source=DISPATCH and recoverable=True apply
+            # without calling is_recoverable_error().
             self.on_exception(event, exc)
 
-    def on_exception(self, event: FileSystemEvent, exc: Exception) -> None:
-        """Handle an exception raised while dispatching an event.
+    def on_exception(
+        self,
+        event: FileSystemEvent | None,
+        exc: Exception,
+        *,
+        source: ExceptionSource = ExceptionSource.DISPATCH,
+        watch: ObservedWatch | None = None,
+        recoverable: bool = True,
+    ) -> None:
+        """Handle an exception raised during event dispatch or by a backend emitter.
 
-        Override this method to report dispatch failures to your application.
+        Override this method to report failures to your application.
         By default, the exception is logged with its traceback. Ordinary
         exceptions raised by this hook are logged by the observer; exceptions
         such as ``KeyboardInterrupt`` and ``SystemExit`` still propagate.
 
-        :param event: The event whose dispatch failed.
-        :param exc: The exception raised by the event handler.
+        :param event:
+            The event whose dispatch failed, or ``None`` for emitter/observer
+            exceptions not tied to a single filesystem event.
+        :param exc:
+            The exception raised.
+        :param source:
+            Where the exception originated (:class:`~watchdog.utils.errors.ExceptionSource`).
+        :param watch:
+            The :class:`~watchdog.observers.api.ObservedWatch` associated with
+            the failure when ``source`` is ``EMITTER`` or ``OBSERVER``.
+        :param recoverable:
+            Whether the failure is classified as transient/recoverable (for
+            example, a temporary network share disconnect) versus permanent.
         """
-        logging.getLogger(__name__).error("Error dispatching event %r to handler %r", event, self, exc_info=exc)
+        if event is not None:
+            logging.getLogger(__name__).error("Error dispatching event %r to handler %r", event, self, exc_info=exc)
+        else:
+            logging.getLogger(__name__).error(
+                "Error from %s for watch %r (recoverable=%s)",
+                source.value,
+                watch,
+                recoverable,
+                exc_info=exc,
+            )
 
     def on_any_event(self, event: FileSystemEvent) -> None:
         """Catch-all event handler.
@@ -531,6 +565,9 @@ class PathMatchingEventHandler(FileSystemEventHandler):
 
             matched = any(self.is_included(p, base_path=base_path) for p in paths)
         except Exception as exc:
+            # Dispatch errors are isolated to this event and the observer keeps
+            # running, so default source=DISPATCH and recoverable=True apply
+            # without calling is_recoverable_error().
             self.on_exception(event, exc)
             return
 

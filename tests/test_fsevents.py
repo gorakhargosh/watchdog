@@ -208,6 +208,7 @@ def test_observer_propagates_stream_startup_failure(p: P, *, already_running: bo
                 with pytest.raises(OSError, match="native startup failed"):
                     observer.start()
         assert not observer.emitters
+        assert not observer.exceptions
     finally:
         observer.stop()
         if observer.is_alive():

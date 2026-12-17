@@ -684,3 +684,64 @@ def test_zero_inode_directories_are_all_walked(p):
     with patch("watchdog.utils.dirsnapshot.platform.is_windows", return_value=True):
         snapshot = DirectorySnapshot(root, recursive=True, stat=stats.__getitem__, listdir=fake_listdir)
     assert {p("a"), p("b")} <= set(snapshot.paths)
+
+
+@pytest.mark.parametrize("ignore_device", [False, True])
+def test_hard_links_renamed_together_are_paired_one_to_one(p, ignore_device):
+    # Each renamed hard link must be reported by exactly one move, even though
+    # all of them share the same inode.
+    touch(p("a"))
+    try:
+        os.link(p("a"), p("b"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    def listdir(path):
+        with os.scandir(path) as entries:
+            yield from sorted(entries, key=lambda entry: entry.name)
+
+    ref = DirectorySnapshot(p(""), listdir=listdir)
+    mv(p("a"), p("c"))
+    mv(p("b"), p("d"))
+    snapshot = DirectorySnapshot(p(""), listdir=listdir)
+    diff = DirectorySnapshotDiff(ref, snapshot, ignore_device=ignore_device)
+
+    assert sorted(diff.files_moved) == [(p("a"), p("c")), (p("b"), p("d"))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []
+
+
+@pytest.mark.parametrize("ignore_device", [False, True])
+def test_hard_links_in_renamed_directory_are_moved_once(p, ignore_device):
+    mkdir(p("dir1"))
+    touch(p("dir1", "a"))
+    try:
+        os.link(p("dir1", "a"), p("dir1", "b"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    ref = DirectorySnapshot(p(""))
+    mv(p("dir1"), p("dir2"))
+    snapshot = DirectorySnapshot(p(""))
+    diff = DirectorySnapshotDiff(ref, snapshot, ignore_device=ignore_device)
+
+    assert diff.dirs_moved == [(p("dir1"), p("dir2"))]
+    assert sorted(diff.files_moved) == [(p("dir1", "a"), p("dir2", "a")), (p("dir1", "b"), p("dir2", "b"))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []
+
+
+def test_renaming_one_hard_link_keeps_the_other(p):
+    touch(p("a"))
+    try:
+        os.link(p("a"), p("b"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    ref = DirectorySnapshot(p(""))
+    mv(p("b"), p("c"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+
+    assert diff.files_moved == [(p("b"), p("c"))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []

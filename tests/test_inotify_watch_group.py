@@ -310,53 +310,84 @@ def test_move_to_reconciles_renamed_directory_without_source_watch(p):
     inotify.deactivate()
 
 
-def test_queue_overflow_rebuilds_recursive_watches(p, caplog):
-    class FakeInotifyFD:
-        def __init__(self) -> None:
-            self.next_wd = 0
-            self.removed = []
+class FakeKernelInotifyFD:
+    """Stands in for InotifyFD with a fake kernel that hands out one descriptor per directory."""
 
-        def add_callback(self, path, mask, callback, id_):
+    def __init__(self) -> None:
+        self.kernel: dict[bytes, int] = {}
+        self.masks: dict[bytes, Mask] = {}
+        self.next_wd = 0
+        self.added: list[bytes] = []
+        self.removed: list[tuple[int, object]] = []
+
+    def _watch(self, path: bytes) -> int:
+        if not os.path.isdir(path):
+            raise FileNotFoundError(path)
+        if path not in self.kernel:
             self.next_wd += 1
-            return self.next_wd
+            self.kernel[path] = self.next_wd
+            self.masks[path] = Mask(0)
+        return self.kernel[path]
 
-        def remove_callbacks(self, callbacks) -> None:
-            self.removed.extend(callbacks)
+    def watch_descriptor_for(self, path: bytes, mask: Mask) -> int:
+        wd = self._watch(path)
+        self.masks[path] = Mask(self.masks[path] | mask)  # IN_MASK_ADD: never takes events away from the watch
+        return wd
 
-    mkdir(p("root"))
-    fake_fd = FakeInotifyFD()
-    inotify = InotifyWatchGroup(
+    def add_callback(self, path: bytes, mask: Mask, callback: object, id_: object) -> int:
+        self.added.append(path)
+        wd = self._watch(path)
+        self.masks[path] = mask  # inotify_add_watch replaces the mask of an existing watch
+        return wd
+
+    def remove_callbacks(self, callbacks: list[tuple[int, object]]) -> None:
+        self.removed.extend(callbacks)
+
+    def forget(self, path: bytes) -> None:
+        """The directory was deleted: the kernel dropped its watch."""
+        del self.kernel[path]
+        del self.masks[path]
+
+
+def create_fake_kernel_watch(p, fake_fd: FakeKernelInotifyFD) -> InotifyWatchGroup:
+    return InotifyWatchGroup(
         cast("InotifyFD", fake_fd), p("root").encode(), is_recursive=True, event_mask=WATCHDOG_ALL_EVENTS
     )
+
+
+def test_queue_overflow_reconciles_recursive_watches_in_place(p, caplog):
+    mkdir(p("root", "kept"), parents=True)
+    mkdir(p("root", "gone"))
+    fake_fd = FakeKernelInotifyFD()
+    inotify = create_fake_kernel_watch(p, fake_fd)
+    before = dict(inotify._active_callbacks_by_path)  # noqa: SLF001
+    fake_fd.added.clear()
     mkdir(p("root", "missed", "child"), parents=True)
+    rm(p("root", "gone"), recursive=True)
+    fake_fd.forget(p("root", "gone").encode())
 
     inotify.on_queue_overflow()
 
-    assert fake_fd.removed
-    assert set(inotify._active_callbacks_by_path) == {  # noqa: SLF001
+    # Only the watch of the deleted directory is removed; the live ones are left alone.
+    assert fake_fd.removed == [(before[p("root", "gone").encode()], inotify._id)]  # noqa: SLF001
+    assert fake_fd.added == [p("root", "missed").encode(), p("root", "missed", "child").encode()]
+    after = inotify._active_callbacks_by_path  # noqa: SLF001
+    assert set(after) == {
         p("root").encode(),
+        p("root", "kept").encode(),
         p("root", "missed").encode(),
         p("root", "missed", "child").encode(),
     }
+    assert after[p("root").encode()] == before[p("root").encode()]
+    assert after[p("root", "kept").encode()] == before[p("root", "kept").encode()]
+    assert all(fake_fd.masks[path] == inotify.event_mask for path in after)
     assert "reconciling recursive watches" in caplog.text
     inotify.deactivate()
 
 
 def test_queue_overflow_keeps_events_read_before_it(p):
-    class FakeInotifyFD:
-        def __init__(self) -> None:
-            self.next_wd = 0
-            self.removed = []
-
-        def add_callback(self, path, mask, callback, id_):
-            self.next_wd += 1
-            return self.next_wd
-
-        def remove_callbacks(self, callbacks) -> None:
-            self.removed.extend(callbacks)
-
     mkdir(p("root"))
-    fake_fd = FakeInotifyFD()
+    fake_fd = FakeKernelInotifyFD()
     inotify = InotifyWatchGroup(
         cast("InotifyFD", fake_fd), p("root").encode(), is_recursive=True, event_mask=WATCHDOG_ALL_EVENTS
     )
@@ -508,4 +539,178 @@ def test_tree_intermediate_placeholder_and_pruning(p: P) -> None:
     # Removing b should prune empty placeholder 'a'
     inotify._remove_watch_internally(WatchDescriptor(42))  # noqa: SLF001
     assert inotify._tree.find_node_by_path(p("root", "a").encode()) is None  # noqa: SLF001
+    inotify.deactivate()
+
+
+def test_queue_overflow_replaces_the_watch_of_a_recreated_directory(p):
+    mkdir(p("root", "dir"), parents=True)
+    fake_fd = FakeKernelInotifyFD()
+    inotify = create_fake_kernel_watch(p, fake_fd)
+    old_wd = inotify._active_callbacks_by_path[p("root", "dir").encode()]  # noqa: SLF001
+    # Deleted and created again while the events saying so were lost.
+    rm(p("root", "dir"), recursive=True)
+    fake_fd.forget(p("root", "dir").encode())
+    mkdir(p("root", "dir"))
+
+    inotify.on_queue_overflow()
+
+    new_wd = inotify._active_callbacks_by_path[p("root", "dir").encode()]  # noqa: SLF001
+    assert new_wd != old_wd
+    assert fake_fd.removed == [(old_wd, inotify._id)]  # noqa: SLF001
+    assert inotify._active_callbacks_by_watch[new_wd] == p("root", "dir").encode()  # noqa: SLF001
+    assert old_wd not in inotify._active_callbacks_by_watch  # noqa: SLF001
+    inotify.deactivate()
+
+
+def wait_for_event(inotify: InotifyWatchGroup, expected_path: str, expected_kind: Mask) -> None:
+    """Read events until the one for ``expected_path`` of ``expected_kind``; whatever precedes it is skipped."""
+    while True:
+        event = inotify.read_event()
+        if (
+            isinstance(event, PathedInotifyEvent)
+            and event.path == expected_path.encode()
+            and event.ev.mask & expected_kind
+        ):
+            return
+
+
+@pytest.mark.timeout(5)
+def test_symlinked_root_recursive_default(p):
+    # Regression test for #353: with follow_symlink=False (the default), a
+    # recursive watch on a symlinked root must still discover directories
+    # created in the target after the watch starts.
+    mkdir(p("dir"))
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode(), recursive=True)
+    mkdir(p("dir", "newdir"))
+    wait_for_event(inotify, p("symdir", "newdir"), InotifyConstants.IN_CREATE)
+
+    # The new directory is watched too, under the symlink prefix.
+    touch(p("dir", "newdir", "file"))
+    wait_for_event(inotify, p("symdir", "newdir", "file"), InotifyConstants.IN_CLOSE_WRITE)
+    inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_symlinked_root_nonrecursive_default(p):
+    mkdir(p("dir"))
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode())
+    touch(p("dir", "file"))
+    wait_for_event(inotify, p("symdir", "file"), InotifyConstants.IN_CREATE)
+
+    mkdir(p("dir", "newdir"))
+    wait_for_event(inotify, p("symdir", "newdir"), InotifyConstants.IN_CREATE)
+    # Non-recursive: the new directory itself is not watched.
+    assert p("symdir", "newdir").encode() not in inotify._active_callbacks_by_path  # noqa: SLF001
+    inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_symlinked_root_inner_symlink_not_followed_by_default(p):
+    # Only the scheduled root is followed implicitly; symlinks inside the
+    # tree still honour follow_symlink=False.
+    mkdir(p("dir"))
+    mkdir(p("elsewhere"))
+    symlink(p("elsewhere"), p("dir", "inner"), target_is_directory=True)
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode(), recursive=True)
+    assert p("symdir", "inner").encode() not in inotify._active_callbacks_by_path  # noqa: SLF001
+
+    touch(p("elsewhere", "hidden"))
+    touch(p("dir", "sentinel"))
+    seen = []
+    while True:
+        event = inotify.read_event()
+        if isinstance(event, PathedInotifyEvent):
+            seen.append(event.path)
+            if event.path == p("symdir", "sentinel").encode() and event.ev.mask & InotifyConstants.IN_CLOSE_WRITE:
+                break
+    assert p("symdir", "inner", "hidden").encode() not in seen
+    inotify.deactivate()
+
+
+def test_symlinked_root_mask_strips_dont_follow_only_for_root(p):
+    masks: dict[bytes, Mask] = {}
+
+    class FakeFD:
+        next_wd = 0
+
+        def add_callback(self, path: bytes, mask, callback, id_):
+            self.next_wd += 1
+            masks[path] = mask
+            return self.next_wd
+
+        def remove_callbacks(self, callbacks) -> None:
+            pass
+
+    mkdir(p("dir", "sub"), parents=True)
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+    inotify = InotifyWatchGroup(
+        cast("InotifyFD", FakeFD()), p("symdir").encode(), is_recursive=True, event_mask=WATCHDOG_ALL_EVENTS
+    )
+    assert not masks[p("symdir").encode()] & InotifyConstants.IN_DONT_FOLLOW
+    assert masks[p("symdir", "sub").encode()] & InotifyConstants.IN_DONT_FOLLOW
+    inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_queue_overflow_keeps_symlinked_root_watch(p):
+    # After a queue overflow, _reconcile_callbacks probes each watch with
+    # watch_descriptor_for(). The probe must use the same mask the watch was
+    # registered with: probing the symlinked root with IN_DONT_FOLLOW would
+    # return the symlink inode's descriptor, mark the root watch stale, and
+    # remove/re-add it (queueing IN_IGNORED) instead of keeping it.
+    mkdir(p("dir"))
+    symlink(p("dir"), p("symdir"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("symdir").encode(), recursive=True)
+    root_wd = inotify._active_callbacks_by_path[p("symdir").encode()]  # noqa: SLF001
+
+    # Created while events were lost; the reconcile walk must discover it.
+    mkdir(p("dir", "newdir"))
+    inotify.on_queue_overflow()
+
+    assert inotify._active_callbacks_by_path[p("symdir").encode()] == root_wd  # noqa: SLF001
+    touch(p("dir", "newdir", "file"))
+    wait_for_event(inotify, p("symdir", "newdir", "file"), InotifyConstants.IN_CLOSE_WRITE)
+    inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_queue_overflow_keeps_the_events_another_watch_group_asked_for(p):
+    # Watch groups on one InotifyFD share the kernel's watch of a directory, and with it one mask.
+    # Probing the watches of a group that asked for fewer events must not take events away from the other.
+    mkdir(p("root"))
+    narrow = InotifyWatchGroup(
+        InotifyFD.get_instance(), p("root").encode(), is_recursive=True, event_mask=InotifyConstants.IN_CREATE
+    )
+    wide = create_inotify_watch(p("root").encode(), recursive=True)
+
+    narrow.on_queue_overflow()
+
+    touch(p("root", "file"))
+    wait_for_event(wide, p("root", "file"), InotifyConstants.IN_OPEN)
+    narrow.deactivate()
+    wide.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_queue_overflow_keeps_kernel_watches(p):
+    # Removing a watch queues IN_IGNORED, so on a tree with more directories than
+    # fs.inotify.max_queued_events, removing them all overflows the queue the reconcile is recovering
+    # from. Live watches keep their descriptors instead, and events keep flowing.
+    for i in range(50):
+        mkdir(p("root", f"dir{i}"), parents=True)
+    inotify = create_inotify_watch(p("root").encode(), recursive=True)
+    before = dict(inotify._active_callbacks_by_path)  # noqa: SLF001
+
+    inotify.on_queue_overflow()
+
+    assert inotify._active_callbacks_by_path == before  # noqa: SLF001
+    touch(p("root", "dir7", "after"))
+    wait_for_event(inotify, p("root", "dir7", "after"), InotifyConstants.IN_CREATE)
     inotify.deactivate()

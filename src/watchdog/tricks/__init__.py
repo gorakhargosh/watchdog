@@ -29,8 +29,10 @@ import contextlib
 import functools
 import logging
 import os
+import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -51,6 +53,28 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 echo_events = functools.partial(echo.echo, write=lambda msg: logger.info(msg))
+
+
+def _strip_quoting_marks(token: str) -> str:
+    """Remove surrounding quotes from a token.
+
+    ``shlex.split(posix=False)`` keeps the quotes around tokens on Windows,
+    which would otherwise be passed to the subprocess verbatim.
+    """
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
+        return token[1:-1]
+    return token
+
+
+def _decode_raw_path(path: str | bytes) -> str:
+    """Return the given event path as ``str``, decoding bytes on the way.
+
+    Paths coming from OS callbacks may be ``bytes``; template substitution
+    and ``shlex`` need ``str`` values to work on them.
+    """
+    if isinstance(path, bytes):
+        return path.decode(sys.getfilesystemencoding(), errors="replace")
+    return path
 
 
 class Trick(PatternMatchingEventHandler):
@@ -85,6 +109,11 @@ class LoggerTrick(Trick):
 
 class ShellCommandTrick(Trick):
     """Executes shell commands in response to matched events.
+
+    The command is parsed with :func:`shlex.split` and executed without a
+    shell, so shell metacharacters (``;``, ``&&``, ``|``, ``>``, ``$(...)``)
+    in file names cannot be interpreted. Note that, for the same reason, shell
+    operators used in the command itself are no longer supported.
 
     :param shell_command:
         The shell command to execute.
@@ -142,28 +171,56 @@ class ShellCommandTrick(Trick):
             return
 
         object_type = "directory" if event.is_directory else "file"
+        src_path = _decode_raw_path(event.src_path)
+        dest_path = _decode_raw_path(event.dest_path)
+
+        if self.shell_command is None:
+            # No shell command configured: print the event directly instead of
+            # spawning an ``echo`` subprocess (there is no portable ``echo`` binary).
+            if dest_path:
+                sys.stdout.write(f"{event.event_type} {object_type} from {src_path} to {dest_path}\n")
+            else:
+                sys.stdout.write(f"{event.event_type} {object_type} {src_path}\n")
+            return
+
+        # Quote substituted paths so that spaces and shell metacharacters in
+        # file names stay intact.
+        if platform.is_windows():
+            # ``shlex.split(posix=False)`` preserves backslashes in Windows
+            # paths, but it still splits on spaces. Wrap the path in double
+            # quotes (the ``_strip_quoting_marks`` pass below removes them) so
+            # paths containing spaces arrive as a single argument.
+            src_path = '"' + src_path.replace('"', "") + '"'
+            dest_path = '"' + dest_path.replace('"', "") + '"' if dest_path else ""
+        else:
+            src_path = shlex.quote(src_path)
+            dest_path = shlex.quote(dest_path)
+
         context = {
-            "watch_src_path": event.src_path,
-            "watch_dest_path": event.dest_path,
+            "watch_src_path": src_path,
+            "watch_dest_path": dest_path,
             "watch_event_type": event.event_type,
             "watch_object": object_type,
         }
+        command = Template(self.shell_command).safe_substitute(**context)
 
-        if self.shell_command is None:
-            if event.dest_path:
-                command = 'echo "${watch_event_type} ${watch_object} from ${watch_src_path} to ${watch_dest_path}"'
-            else:
-                command = 'echo "${watch_event_type} ${watch_object} ${watch_src_path}"'
+        if self.shell_executable:
+            # The caller explicitly asked for a shell: honor ``shell_executable``
+            # and interpret the command (including shell operators) with it.
+            self.process = subprocess.Popen(
+                command,
+                shell=True,
+                executable=self.shell_executable,
+                cwd=self.cwd,
+            )
         else:
-            command = self.shell_command
-
-        command = Template(command).safe_substitute(**context)
-        self.process = subprocess.Popen(
-            command,
-            shell=True,
-            executable=self.shell_executable,
-            cwd=self.cwd,
-        )
+            # No shell requested: split the command with ``shlex`` and run it
+            # directly, so shell metacharacters in watched paths cannot be
+            # interpreted without the user asking for a shell.
+            argv = shlex.split(command, posix=not platform.is_windows())
+            if platform.is_windows():
+                argv = [_strip_quoting_marks(token) for token in argv]
+            self.process = subprocess.Popen(argv, shell=False, cwd=self.cwd)
         if self.wait_for_process:
             self.process.wait()
         else:
@@ -258,6 +315,9 @@ class AutoRestartTrick(Trick):
         self._is_process_stopping = False
         self._is_trick_stopping = False
         self._stopping_lock = threading.RLock()
+        # Watchers stopped by a restart are joined by `stop()`, wherever the
+        # restart ran from (see #1291).
+        self._watchers_to_join: list[ProcessWatcher] = []
 
     debounce_interval_seconds = renamed_attribute(
         "debounce_interval_seconds",
@@ -281,33 +341,50 @@ class AutoRestartTrick(Trick):
                 return
             self._is_trick_stopping = True
 
-        process_watcher = self.process_watcher
+        # Stop the debouncer outside the stopping lock: its thread invokes
+        # `_restart_process()` while holding its own condition, so acquiring
+        # both locks in the opposite order here could deadlock.
         if self.event_debouncer is not None:
             self.event_debouncer.stop()
-        self._stop_process()
 
-        # Don't leak threads: Wait for background threads to stop.
+        with self._stopping_lock:
+            # `_restart_process()` holds this lock for its whole body and
+            # re-checks the stopping flag under it, so no restart can be in
+            # flight here and no watcher can be created after this point.
+            self._stop_process()
+            watchers_to_join = self._watchers_to_join
+            self._watchers_to_join = []
+
+        # Don't leak threads: Wait for background threads to stop. Joining
+        # outside the lock is required, as a watcher thread may be waiting for
+        # it after a restart was refused.
         if self.event_debouncer is not None:
             self.event_debouncer.join()
-        if process_watcher is not None:
+        for process_watcher in watchers_to_join:
             process_watcher.join()
 
     def _start_process(self) -> None:
-        if self._is_trick_stopping:
-            return
+        # Holding the stopping lock across the check and the launch is what
+        # makes `stop()` and a concurrent restart mutually exclusive. Without
+        # it, `_restart_process()` could pass the check below, then `stop()`
+        # would run to completion, and only afterwards would the replacement
+        # process and watcher appear -- never stopped, never joined (#1291).
+        with self._stopping_lock:
+            if self._is_trick_stopping:
+                return
 
-        # Put the child in its own process group so `kill_process()` can reach
-        # the whole tree. POSIX uses `setsid()`, which Windows does not have;
-        # Windows uses the `CREATE_NEW_PROCESS_GROUP` creation flag, which is
-        # `0` (i.e. no-op) elsewhere.
-        self.process = subprocess.Popen(
-            self.command,
-            preexec_fn=getattr(os, "setsid", None),
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-        )
-        if self.restart_on_command_exit:
-            self.process_watcher = ProcessWatcher(self.process, self._restart_process)
-            self.process_watcher.start()
+            # Put the child in its own process group so `kill_process()` can reach
+            # the whole tree. POSIX uses `setsid()`, which Windows does not have;
+            # Windows uses the `CREATE_NEW_PROCESS_GROUP` creation flag, which is
+            # `0` (i.e. no-op) elsewhere.
+            self.process = subprocess.Popen(
+                self.command,
+                preexec_fn=getattr(os, "setsid", None),
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            if self.restart_on_command_exit:
+                self.process_watcher = ProcessWatcher(self.process, self._restart_process)
+                self.process_watcher.start()
 
     def _stop_process(self) -> None:
         # Ensure the body of the function is not run in parallel in different threads.
@@ -319,6 +396,8 @@ class AutoRestartTrick(Trick):
         try:
             if self.process_watcher is not None:
                 self.process_watcher.stop()
+                # Callers hold `_stopping_lock`, which also protects this list.
+                self._watchers_to_join.append(self.process_watcher)
                 self.process_watcher = None
 
             if self.process is not None:
@@ -353,11 +432,18 @@ class AutoRestartTrick(Trick):
             self._restart_process()
 
     def _restart_process(self) -> None:
-        if self._is_trick_stopping:
-            return
-        self._stop_process()
-        self._start_process()
-        self.restart_count += 1
+        # The whole restart is atomic with respect to `stop()`: holding the
+        # lock here means `stop()` either sees the replacement process and
+        # watcher, or refuses the restart, but never misses one in between.
+        with self._stopping_lock:
+            if self._is_trick_stopping:
+                return
+            self._stop_process()
+            self._start_process()
+            # Keep the join backlog bounded in long-running sessions: whatever
+            # already exited needs no `join()` anymore.
+            self._watchers_to_join = [watcher for watcher in self._watchers_to_join if watcher.is_alive()]
+            self.restart_count += 1
 
 
 if platform.is_windows():
