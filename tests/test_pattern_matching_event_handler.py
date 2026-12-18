@@ -180,6 +180,32 @@ def test_patterns():
     assert handler1.patterns == g_allowed_patterns
 
 
+def test_str_patterns():
+    # A single pattern given as a plain string is one pattern, not one
+    # pattern per character (as RegexMatchingEventHandler already treats
+    # a string `regexes` argument).
+    handler = PatternMatchingEventHandler(patterns="**/*.py")
+    assert handler.patterns == ["**/*.py"]
+    assert handler.is_included("/path/blah.py")
+    assert not handler.is_included("/path/blah.txt")
+
+
+def test_str_ignore_patterns():
+    handler = PatternMatchingEventHandler(ignore_patterns="**/*.pyc")
+    assert handler.ignore_patterns == ["**/*.pyc"]
+    assert handler.is_ignored("/path/blah.pyc")
+    assert not handler.is_ignored("/path/blah.py")
+
+    events_collected: list[FileSystemEvent] = []
+    handler.on_any_event = lambda e: events_collected.append(e)
+    handler.dispatch(FileCreatedEvent("/path/blah.pyc"))
+    handler.dispatch(FileCreatedEvent("/path/blah.py"))
+    assert [event.src_path for event in events_collected] == ["/path/blah.py"]
+
+    with pytest.raises(ValueError, match="conflicting patterns"):
+        PatternMatchingEventHandler(patterns="**/*.py", ignore_patterns="**/*.py")
+
+
 def test_rename_to_ignored_pattern():
     """
     Regression test for #412.
