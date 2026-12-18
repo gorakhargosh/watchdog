@@ -624,13 +624,20 @@ class InotifyFD(BaseThread):
             Event bit mask.
         """
         # returns an existing watch descriptor, if one already exists for path:
-        wd = inotify_add_watch(self._inotify_fd, path, mask)
+        # IN_MASK_ADD adds mask to an existing watch in the same syscall, so a
+        # later registration cannot narrow the events of an earlier one and
+        # there is no window where the old bits are dropped.
+        wd = inotify_add_watch(self._inotify_fd, path, Mask(InotifyConstants.IN_MASK_ADD | mask))
         if wd == -1:
             InotifyFD._raise_error()
         watch = self._watch_for_wd.get(wd)
         if watch is None:
             watch = Watch(wd, mask, path)
             self._watch_for_wd[wd] = watch
+        elif watch.mask != mask:
+            # Extra bits are harmless: each emitter filters events per its own
+            # event_filter when queueing.
+            watch.mask = Mask(watch.mask | mask)
         return watch
 
     def _remove_callback(self, wd: WatchDescriptor, id_: CallbackId) -> None:
