@@ -38,6 +38,31 @@ def test_tree_lookup_and_move(watch_root: bytes, tmp_path: Path) -> None:
     assert tree.resolve_path(3) == os.path.join(watch_root, b"dst", b"sub", b"leaf")
 
 
+def test_curdir_root_accepts_nested_path() -> None:
+    tree: WatchTree[int] = WatchTree(b".")
+    root_node = tree.insert_node(b".", 1)
+    node = tree.insert_node(b"./sub", 2)
+
+    assert root_node is not None
+    assert node is not None
+    assert root_node.children == {b"sub": node}
+    assert tree.find_node_by_path(b"./sub") is node
+    assert tree.find_node_by_path(b"") is root_node
+    assert tree.resolve_path(2) == os.path.join(b".", b"sub")
+
+
+@pytest.mark.parametrize("path", [b"..", b"../outside", b"sub/../../outside", b"/abs/outside"])
+def test_curdir_root_rejects_outside_path(path: bytes) -> None:
+    tree: WatchTree[int] = WatchTree(b".")
+    root_node = tree.insert_node(b".", 1)
+
+    assert root_node is not None
+    assert tree.insert_node(path, 2) is None
+    assert tree.find_node_by_path(path) is None
+    assert root_node.children == {}
+    assert tree.watch_descriptors() == [1]
+
+
 @pytest.mark.parametrize("op", ["subtree", "remove_wd", "deleted_dir"])
 def test_tree_detach(watch_root: bytes, op: str) -> None:
     tree: WatchTree[int] = WatchTree(watch_root)
