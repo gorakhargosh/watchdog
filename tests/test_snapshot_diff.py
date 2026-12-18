@@ -124,6 +124,85 @@ def test_delete_symlink_to_existing_file(p):
     assert diff.files_created == []
 
 
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_create_dangling_symlink(p):
+    # A symlink whose target does not exist cannot be stat'ed through the
+    # target, but the link itself is a real entry and its creation must be
+    # reported.
+    mkdir(p("dir"))
+    ref = DirectorySnapshot(p(""))
+    symlink("missing", p("dir", "dangling"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert diff.files_created == [p("dir", "dangling")]
+    assert diff.files_deleted == []
+    assert diff.files_moved == []
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_delete_dangling_symlink(p):
+    mkdir(p("dir"))
+    symlink("missing", p("dir", "dangling"))
+    ref = DirectorySnapshot(p(""))
+    rm(p("dir", "dangling"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert diff.files_deleted == [p("dir", "dangling")]
+    assert diff.files_created == []
+    assert diff.files_moved == []
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_move_dangling_symlink(p):
+    symlink("missing", p("dangling"))
+    ref = DirectorySnapshot(p(""))
+    mv(p("dangling"), p("renamed"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert diff.files_moved == [(p("dangling"), p("renamed"))]
+    assert diff.files_created == []
+    assert diff.files_deleted == []
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_delete_symlink_target_keeps_symlink(p):
+    # Deleting a symlink's target turns the link dangling: the target is
+    # deleted, and the link's identity changes from the target's to its own,
+    # which the diff reports as a replacement instead of a plain deletion
+    # that would leave the still-existing link unaccounted for.
+    touch(p("a"))
+    symlink("a", p("a.link"))
+    ref = DirectorySnapshot(p(""))
+    rm(p("a"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert set(diff.files_deleted) == {p("a"), p("a.link")}
+    assert diff.files_created == [p("a.link")]
+    assert diff.files_moved == []
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_symlink_loop_entries_are_visible(p):
+    # Symlinks forming a loop cannot be stat'ed through their targets
+    # (ELOOP), but they are real entries and must not be dropped.
+    symlink("loop-b", p("loop-a"))
+    symlink("loop-a", p("loop-b"))
+    ref = DirectorySnapshot(p(""))
+    rm(p("loop-a"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert diff.files_deleted == [p("loop-a")]
+    assert diff.files_created == []
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_snapshot_of_dangling_symlink(p):
+    symlink("missing", p("dangling"))
+    snapshot = DirectorySnapshot(p("dangling"))
+    assert snapshot.paths == {p("dangling")}
+    assert snapshot.isdir(p("dangling")) is False
+
+    # A root that does not exist at all still raises, so callers can detect
+    # a deleted watch.
+    with pytest.raises(FileNotFoundError):
+        DirectorySnapshot(p("does-not-exist"))
+
+
 def test_dir_modify_on_create(p):
     ref = DirectorySnapshot(p(""))
     wait()

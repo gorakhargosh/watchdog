@@ -36,7 +36,7 @@ import errno
 import os
 import sys
 from collections import defaultdict
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISLNK
 from typing import TYPE_CHECKING
 
 from watchdog.utils import platform
@@ -393,7 +393,12 @@ class DirectorySnapshot:
         self._inode_to_path: dict[tuple[int, int], bytes | str] = {}
         self._birthtimes: dict[bytes | str, int | None] = {}
 
-        st = self.stat(path)
+        st = self._stat_entry(path)
+        if st is None:
+            # The root does not exist (or cannot be stat'ed): surface the
+            # original error, which callers such as PollingEmitter rely on
+            # to detect a deleted watch.
+            st = self.stat(path)
         self._stat_info[path] = st
         self._inode_to_path[(st.st_ino, st.st_dev)] = path
         # Linux statx reads the live path, which may no longer exist at diff time.
@@ -404,6 +409,27 @@ class DirectorySnapshot:
             self._inode_to_path[i] = p
             self._stat_info[p] = st
             self.birthtime(p)
+
+    def _stat_entry(self, path: str) -> os.stat_result | None:
+        """Stat a directory entry, or return None if it cannot be stat'ed.
+
+        A dangling symlink (or a symlink loop) cannot be stat'ed through its
+        target, but the link itself is a real directory entry. Falling back
+        to ``os.lstat`` for symlinks keeps their creation, deletion,
+        retargeting and moves visible to snapshot diffs instead of dropping
+        them silently. Entries that vanished between listing and stat'ing,
+        and entries on virtual filesystems that ``os.lstat`` cannot see,
+        still return None.
+        """
+        try:
+            return self.stat(path)
+        except OSError:
+            pass
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        return st if S_ISLNK(st.st_mode) else None
 
     @staticmethod
     def _dir_identity(path: str, st: os.stat_result) -> tuple[int, int] | str:
@@ -447,8 +473,9 @@ class DirectorySnapshot:
 
         entries = []
         for p in paths:
-            with contextlib.suppress(OSError):
-                entry = (p, self.stat(p))
+            st = self._stat_entry(p)
+            if st is not None:
+                entry = (p, st)
                 entries.append(entry)
                 yield entry
 
@@ -514,6 +541,11 @@ class DirectorySnapshot:
 
         if platform.is_linux() and is_statx_available():
             follow = self.stat == os.stat
+            if st is not None and S_ISLNK(st.st_mode):
+                # The entry was recorded from lstat (a dangling symlink or a
+                # symlink loop): its birth time is the link's own, and
+                # following it would fail or describe another file.
+                follow = False
             btime_ns = get_statx_birthtime_ns(path, follow_symlinks=follow)
             self._birthtimes[path] = btime_ns
             return btime_ns

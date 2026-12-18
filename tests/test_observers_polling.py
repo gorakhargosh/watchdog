@@ -27,7 +27,7 @@ from watchdog.observers.polling import PollingEmitter as Emitter
 from watchdog.utils import platform
 from watchdog.utils.dirsnapshot import EmptyDirectorySnapshot
 
-from .shell import chmod, mkdir, msize, mv, rm, touch
+from .shell import chmod, mkdir, msize, mv, rm, symlink, touch
 
 SLEEP_TIME = 0.5
 
@@ -336,3 +336,30 @@ def test_reused_inode_replacement_emits_delete_and_create(p, event_queue, was_di
             events.add(event)
 
     assert events == {deleted_cls(path), created_cls(path)}
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_dangling_symlink_events(p, event_queue):
+    # A symlink whose target does not exist is still a directory entry:
+    # creating it must emit a creation event and removing it a deletion
+    # event, instead of staying invisible to the polling emitter.
+    emitter = Emitter(event_queue, ObservedWatch(p(""), recursive=True))
+    emitter.on_thread_start()
+
+    symlink("missing", p("dangling"))
+    emitter.queue_events(0)
+    events = set()
+    while not event_queue.empty():
+        event, _ = event_queue.get_nowait()
+        if not event.is_directory:
+            events.add(event)
+    assert events == {FileCreatedEvent(p("dangling"))}
+
+    rm(p("dangling"))
+    emitter.queue_events(0)
+    events = set()
+    while not event_queue.empty():
+        event, _ = event_queue.get_nowait()
+        if not event.is_directory:
+            events.add(event)
+    assert events == {FileDeletedEvent(p("dangling"))}
