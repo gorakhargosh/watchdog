@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from watchdog.events import FileSystemMovedEvent
 from watchdog.utils import BaseThread
 from watchdog.utils.bricks import _EMPTY, SkipRepeatsQueue
+from watchdog.utils.errors import ExceptionSource, is_recoverable_error
 
 if TYPE_CHECKING:
     import types
@@ -41,6 +42,21 @@ class _DrainSentinel:
         self.completed = False
 
 
+class _EmitterErrorBarrier:
+    """Internal FIFO item delivering an emitter exception to the dispatcher thread.
+
+    Uses default identity equality so ``SkipRepeatsQueue`` never deduplicates
+    error notifications.
+    """
+
+    __slots__ = ("exc", "recoverable", "watch")
+
+    def __init__(self, watch: ObservedWatch, exc: Exception, *, recoverable: bool) -> None:
+        self.watch = watch
+        self.exc = exc
+        self.recoverable = recoverable
+
+
 class EventQueue(SkipRepeatsQueue):
     """Thread-safe event queue based on a special queue that skips adding
     the same event (:class:`watchdog.events.FileSystemEvent`) multiple times
@@ -54,12 +70,12 @@ class EventQueue(SkipRepeatsQueue):
         ``int``
     """
 
-    def _discard_sentinel(self, sentinel: _DrainSentinel) -> bool:
-        """Delete an unconsumed drain sentinel from the queue if it is still waiting.
+    def _discard_sentinel(self, sentinel: object) -> bool:
+        """Delete an unconsumed control item from the queue if it is still waiting.
 
         Called when the dispatcher thread exits before it could pop ``sentinel``,
-        so the sentinel is not left sitting in the queue as an unfinished task.
-        Returns ``True`` if the sentinel was found and removed, ``False`` if it
+        so control items (drain or stop sentinels) are not left sitting in the queue
+        as unfinished tasks. Returns ``True`` if an item was removed, ``False`` if it
         had already been popped.
         """
         # self.mutex is queue.Queue's internal threading.Lock protecting self.queue
@@ -240,17 +256,34 @@ class EventEmitter(BaseThread):
             ``Seconds``
         """
 
+    def flush(self) -> None:
+        """Best-effort, backend-specific synchronization of pending native
+        events into this emitter's event queue.
+
+        When supported by the backend, events currently buffered by the native
+        event source are processed and placed into the event queue before
+        returning. This method does not dispatch events to handlers and does
+        not guarantee that future filesystem changes have been observed by the
+        operating system.
+
+        Does nothing by default on backends without explicit flush support
+        (for example, polling emitters).
+        """
+
     def run(self) -> None:
         exit_error: Exception | None = None
         try:
             while self.should_keep_running():
                 self.queue_events(self.timeout)
         except Exception as exc:
-            # Record ordinary emitter failures for lifecycle hooks / future supervision
+            # Record ordinary emitter failures for lifecycle hooks / error reporting
             # while letting process-control BaseExceptions propagate untouched.
+            # When owned by a BaseObserver (_on_exit is set), suppress re-raising on
+            # the background thread so handled errors do not dump tracebacks to stderr.
             exit_error = exc
             self._exception = exc
-            raise
+            if self._on_exit is None:
+                raise
         finally:
             self._notify_exit(exit_error)
 
@@ -288,8 +321,12 @@ class EventDispatcher(BaseThread):
 
     def stop(self) -> None:
         BaseThread.stop(self)
-        with contextlib.suppress(queue.Full):
-            self.event_queue.put_nowait(EventDispatcher.stop_event)
+        # Skip enqueueing stop_event if the dispatcher already finished its
+        # finally cleanup, otherwise stop_event stays queued as an unfinished task.
+        with self._drain_lock:
+            if not self._dispatcher_exited:
+                with contextlib.suppress(queue.Full):
+                    self.event_queue.put_nowait(EventDispatcher.stop_event)
 
     @property
     def event_queue(self) -> EventQueue:
@@ -328,9 +365,13 @@ class EventDispatcher(BaseThread):
             if active is not None:
                 self.event_queue._discard_sentinel(active)  # noqa: SLF001
                 active.done_event.set()
+            # Discard any unconsumed stop_event sentinels put after _stopped_event exited the loop.
+            while self.event_queue._discard_sentinel(EventDispatcher.stop_event):  # noqa: SLF001
+                pass
             if self.should_keep_running():
-                # Unexpected dispatcher exit: tear down emitters so they don't keep
-                # running as orphaned producer threads leaking into event_queue.
+                # Unexpected dispatcher-loop crash (internal error, not classified
+                # via is_recoverable_error()): tear down emitters immediately so they
+                # don't keep running as orphaned producer threads leaking into event_queue.
                 try:
                     self.on_thread_stop()
                 except Exception:
@@ -364,12 +405,23 @@ class BaseObserver(EventDispatcher):
         self._emitter_class = emitter_class
         self._emitter_kwargs = kwargs
         self._lock = threading.RLock()
+        # Leaf lock synchronizing _emitter_for_watch mutations and _emitter_exceptions
+        # with _on_emitter_exit(). Never hold this lock across start(), stop(), or join(),
+        # and always acquire after self._lock if both are taken.
+        self._exceptions_lock = threading.Lock()
         self._watches: set[ObservedWatch] = set()
         self._handlers: defaultdict[ObservedWatch, set[FileSystemEventHandler]] = defaultdict(set)
         self._emitters: set[EventEmitter] = set()
         self._emitter_for_watch: dict[ObservedWatch, EventEmitter] = {}
+        self._emitter_exceptions: dict[ObservedWatch, Exception] = {}
         self._draining = False
         self._drain_completed: bool | None = None
+
+    @property
+    def exceptions(self) -> dict[ObservedWatch, Exception]:
+        """Snapshot of the most recent unhandled emitter exception per watch."""
+        with self._exceptions_lock:
+            return dict(self._emitter_exceptions)
 
     def _on_emitter_exit(self, emitter: EventEmitter, exc: Exception | None) -> None:
         """Internal lifecycle hook called when an emitter thread exits.
@@ -378,11 +430,66 @@ class BaseObserver(EventDispatcher):
         emitter termination without joining or restarting from the emitter thread.
         """
         if exc is not None:
-            logger.debug("Emitter for %r exited with exception: %r", emitter.watch, exc)
+            recoverable = is_recoverable_error(exc)
+            # Only acquire the leaf _exceptions_lock here (never self._lock) so an
+            # observer caller waiting in emitter.start()/join() while holding self._lock
+            # cannot AB-BA deadlock with the exiting emitter thread.
+            with self._exceptions_lock:
+                # Ignore stale/unscheduled emitters so an emitter failing during
+                # unschedule() or teardown cannot re-populate _emitter_exceptions.
+                if self._emitter_for_watch.get(emitter.watch) is not emitter:
+                    return
+                self._emitter_exceptions[emitter.watch] = exc
+            # Route error reporting onto the dispatcher thread via event_queue so
+            # user on_exception() hooks never run on the dying emitter thread.
+            with self._drain_lock:
+                if not self._dispatcher_exited:
+                    self.event_queue.put(_EmitterErrorBarrier(emitter.watch, exc, recoverable=recoverable))
+                    return
+            # Fallback if the dispatcher exited before (or concurrently while) this
+            # emitter died: the error is already recorded in _emitter_exceptions,
+            # so log it here instead of enqueueing a barrier that will never run.
+            logger.error(
+                "Unhandled emitter error for %r (recoverable=%s)",
+                emitter.watch,
+                recoverable,
+                exc_info=exc,
+            )
+
+    def on_emitter_error(self, watch: ObservedWatch, exc: Exception, *, recoverable: bool) -> None:
+        """Handle an unhandled exception from an emitter on the dispatcher thread.
+
+        Fans out to each active handler's :meth:`~watchdog.events.FileSystemEventHandler.on_exception`
+        hook with ``source=ExceptionSource.EMITTER``, ``watch=watch``, and
+        ``recoverable=recoverable``. Emitter errors are delivered here while
+        the dispatcher is active, or logged directly as a fallback if the
+        dispatcher has already exited. Ordinary exceptions raised by an
+        override are caught and logged so the dispatcher thread stays alive.
+        """
+        with self._lock:
+            handlers = list(self._handlers.get(watch, ()))
+        if not handlers:
+            logger.error("Unhandled emitter error for %r (recoverable=%s)", watch, recoverable, exc_info=exc)
+            return
+        for handler in handlers:
+            with self._lock:
+                is_active = handler in self._handlers.get(watch, ())
+            if is_active:
+                try:
+                    handler.on_exception(
+                        None,
+                        exc,
+                        source=ExceptionSource.EMITTER,
+                        watch=watch,
+                        recoverable=recoverable,
+                    )
+                except Exception:
+                    logger.exception("Error in on_exception hook for %r", handler)
 
     def _add_emitter(self, emitter: EventEmitter) -> None:
         emitter._on_exit = self._on_emitter_exit  # noqa: SLF001
-        self._emitter_for_watch[emitter.watch] = emitter
+        with self._exceptions_lock:
+            self._emitter_for_watch[emitter.watch] = emitter
         self._emitters.add(emitter)
 
     def _stop_and_join_emitters(self, emitters: list[EventEmitter]) -> None:
@@ -399,19 +506,24 @@ class BaseObserver(EventDispatcher):
             with contextlib.suppress(RuntimeError):
                 emitter.join()
 
-    def _remove_emitter(self, emitter: EventEmitter) -> None:
-        del self._emitter_for_watch[emitter.watch]
+    def _detach_emitter(self, emitter: EventEmitter) -> None:
+        """Detach ``emitter`` and clear any recorded error; caller must hold ``self._lock``."""
+        with self._exceptions_lock:
+            del self._emitter_for_watch[emitter.watch]
+            self._emitter_exceptions.pop(emitter.watch, None)
         self._emitters.remove(emitter)
-        if emitter.should_keep_running():
-            emitter.stop()
-        with contextlib.suppress(RuntimeError):
-            emitter.join()
+
+    def _remove_emitter(self, emitter: EventEmitter) -> None:
+        self._detach_emitter(emitter)
+        self._stop_and_join_emitters([emitter])
 
     def _detach_emitters(self) -> list[EventEmitter]:
         """Detach and return all emitters; caller must hold ``self._lock``."""
         emitters = list(self._emitters)
+        with self._exceptions_lock:
+            self._emitter_for_watch.clear()
+            self._emitter_exceptions.clear()
         self._emitters.clear()
-        self._emitter_for_watch.clear()
         return emitters
 
     def _clear_emitters(self) -> None:
@@ -602,8 +714,11 @@ class BaseObserver(EventDispatcher):
         with self._lock:
             emitter = self._emitter_for_watch[watch]
             del self._handlers[watch]
-            self._remove_emitter(emitter)
+            self._detach_emitter(emitter)
             self._watches.remove(watch)
+        # Stop and join outside self._lock so concurrent handlers or exiting emitters
+        # never block on self._lock while join() waits for thread termination.
+        self._stop_and_join_emitters([emitter])
 
     def unschedule_all(self) -> None:
         """Unschedules all watches and detaches all associated event handlers."""
@@ -689,6 +804,12 @@ class BaseObserver(EventDispatcher):
                     entry.completed = True
                     entry.done_event.set()
                     return
+                if isinstance(entry, _EmitterErrorBarrier):
+                    try:
+                        self.on_emitter_error(entry.watch, entry.exc, recoverable=entry.recoverable)
+                    except Exception:
+                        logger.exception("Error in on_emitter_error for %r", entry.watch)
+                    return
 
             event, watch = entry
 
@@ -725,6 +846,9 @@ class BaseObserver(EventDispatcher):
                     is_active = handler in self._handlers.get(watch, ())
                 if is_active:
                     event.watch_path = watch.path
-                    handler.dispatch(event)
+                    try:
+                        handler.dispatch(event)
+                    except Exception:
+                        logger.exception("Error dispatching event %r to handler %r", event, handler)
         finally:
             event_queue.task_done()

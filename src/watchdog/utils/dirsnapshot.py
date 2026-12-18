@@ -35,6 +35,7 @@ import contextlib
 import errno
 import os
 import sys
+from collections import defaultdict
 from stat import S_ISDIR
 from typing import TYPE_CHECKING
 
@@ -91,21 +92,6 @@ class DirectorySnapshotDiff:
             def get_inode(directory: DirectorySnapshot, full_path: bytes | str) -> int | tuple[int, int]:
                 return directory.inode(full_path)
 
-        if ignore_device:
-            # Retain each snapshot's canonical path when hard links share an inode.
-            ref_paths = {ref.inode(path)[0]: ref.path(ref.inode(path)) for path in ref.paths}
-            snapshot_paths = {snapshot.inode(path)[0]: snapshot.path(snapshot.inode(path)) for path in snapshot.paths}
-
-            def get_ref_path(uid: tuple[int, int]) -> bytes | str | None:
-                return ref.path(uid) or ref_paths.get(uid[0])
-
-            def get_snapshot_path(uid: tuple[int, int]) -> bytes | str | None:
-                return snapshot.path(uid) or snapshot_paths.get(uid[0])
-
-        else:
-            get_ref_path = ref.path
-            get_snapshot_path = snapshot.path
-
         def is_same_entry(ref_path: bytes | str, new_path: bytes | str) -> bool:
             # A file cannot be renamed into a directory or vice versa (#303).
             if ref.isdir(ref_path) != snapshot.isdir(new_path):
@@ -130,40 +116,45 @@ class DirectorySnapshotDiff:
                 deleted.add(path)
 
         # find moved paths
+        # Several paths can share an inode (hard links), so pair the deleted and
+        # created paths of each inode one to one instead of looking up a single
+        # path per inode: every path takes part in at most one move.
+        deleted_by_inode: dict[int | tuple[int, int], list[bytes | str]] = defaultdict(list)
+        for path in deleted:
+            deleted_by_inode[get_inode(ref, path)].append(path)
+        created_by_inode: dict[int | tuple[int, int], list[bytes | str]] = defaultdict(list)
+        for path in created:
+            created_by_inode[get_inode(snapshot, path)].append(path)
+
         moved: set[tuple[bytes | str, bytes | str]] = set()
-        for path in set(deleted):
-            inode = ref.inode(path)
-            new_path = get_snapshot_path(inode)
-            # Only treat this as a move if the inode is now reachable through a
-            # genuinely new path. A symlink (or hard link) shares its target's
-            # inode, so ``new_path`` may still point at the unchanged target,
-            # which is not a move.
-            if (
-                new_path
-                and (new_path not in ref.paths or ref.inode(new_path) != inode)
-                and is_same_entry(path, new_path)
-            ):
-                # file is not deleted but moved
-                deleted.remove(path)
-                moved.add((path, new_path))
+        for inode, old_paths in deleted_by_inode.items():
+            # Some filesystems report no inode number (0): it identifies nothing.
+            if (inode if isinstance(inode, int) else inode[0]) == 0:
+                continue
+            new_paths = sorted(created_by_inode.get(inode, []))
+            if not new_paths:
+                continue
+            used: set[bytes | str] = set()
+            first_unused = 0
+            for old_path in sorted(old_paths):
+                while first_unused < len(new_paths) and new_paths[first_unused] in used:
+                    first_unused += 1
+                old_uid = ref.inode(old_path)
+                match = None
+                for index in range(first_unused, len(new_paths)):
+                    new_path = new_paths[index]
+                    if new_path in used or not is_same_entry(old_path, new_path):
+                        continue
+                    if snapshot.inode(new_path) == old_uid:
+                        match = new_path
+                        break
+                    # With ``ignore_device``, keep looking for a path that also kept its device.
+                    if match is None:
+                        match = new_path
+                if match is not None:
+                    used.add(match)
+                    moved.add((old_path, match))
 
-        for path in set(created):
-            inode = snapshot.inode(path)
-            old_path = get_ref_path(inode)
-            # Only treat this as a move if the inode's previous path is really
-            # gone. A symlink (or hard link) shares its target's inode, so
-            # ``old_path`` may still exist with that inode, which means this is a
-            # creation, not a move.
-            if (
-                old_path
-                and (old_path not in snapshot.paths or snapshot.inode(old_path) != inode)
-                and is_same_entry(old_path, path)
-            ):
-                created.remove(path)
-                moved.add((old_path, path))
-
-        # A hard link can make the two inode lookups select different paths.
-        # A move found in either pass must not also remain a create or delete.
         for old_path, new_path in moved:
             deleted.discard(old_path)
             created.discard(new_path)

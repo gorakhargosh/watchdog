@@ -50,7 +50,11 @@ jobs:
       - name: Build pure wheels
         if: inputs.pure_wheels
         run: |
-          for platform in 'manylinux_2_17_x86_64' 'manylinux_2_17_aarch64' 'manylinux_2_17_i686' 'manylinux_2_17_ppc64le' 'manylinux_2_17_s390x' 'manylinux_2_17_armv7l' 'manylinux_2_17_ppc64' 'manylinux2014_x86_64' 'manylinux2014_i686' 'manylinux2014_aarch64' 'manylinux2014_armv7l' 'manylinux2014_ppc64' 'manylinux2014_ppc64le' 'manylinux2014_s390x' 'win32' 'win_amd64' 'win_ia64' 'win_arm64'
+          for platform in \
+            'manylinux_2_17_x86_64' 'manylinux_2_17_aarch64' 'manylinux_2_17_i686' 'manylinux_2_17_ppc64le' 'manylinux_2_17_s390x' 'manylinux_2_17_armv7l' 'manylinux_2_17_ppc64' \
+            'manylinux2014_x86_64' 'manylinux2014_i686' 'manylinux2014_aarch64' 'manylinux2014_armv7l' 'manylinux2014_ppc64' 'manylinux2014_ppc64le' 'manylinux2014_s390x' \
+            'musllinux_1_1_x86_64' 'musllinux_1_1_aarch64' 'musllinux_1_1_i686' 'musllinux_1_1_ppc64le' 'musllinux_1_1_s390x' 'musllinux_1_1_armv7l' \
+            'win32' 'win_amd64' 'win_ia64' 'win_arm64'
           do
             python setup.py bdist_wheel --plat-name $platform
           done

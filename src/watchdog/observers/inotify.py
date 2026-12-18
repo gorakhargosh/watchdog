@@ -113,10 +113,11 @@ from watchdog.observers.inotify_move_event_grouper import (
     InotifyMoveEventGrouper,
     PathedInotifyEvent,
 )
+from watchdog.utils.flush import wait_for_flush
 from watchdog.utils.watch_tree import INVALID_WATCH_DESCRIPTOR, DirNode, WatchTree
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from watchdog.events import FileSystemEventCtor
@@ -218,12 +219,16 @@ class InotifyWatchGroup(WatchCallback):
     def _callback(self) -> WatchCallback:
         return self
 
-    def read_event(self) -> GroupedInotifyEvent | None:
+    def read_event(self) -> GroupedInotifyEvent | threading.Event | None:
         """Returns a single event or a tuple of from/to events in case of a
         paired move event. If this buffer has been closed, raise the Closed
         exception.
         """
         return self._move_event_grouper.read_event()
+
+    def enqueue_flush(self, done: threading.Event) -> bool:
+        """Enqueue a FIFO flush marker after all events currently in the watch group."""
+        return self._move_event_grouper.put_flush_marker(done)
 
     def on_events_lost(self) -> None:
         """Queue the overflow behind the events read so far, once :meth:`on_queue_overflow` is done."""
@@ -242,19 +247,23 @@ class InotifyWatchGroup(WatchCallback):
             self._remove_watch_internally(wd)
 
     def on_queue_overflow(self) -> None:
-        """Rebuild recursive watches after the kernel drops events."""
+        """Reconcile recursive watches with the tree after the kernel drops events.
+
+        An overflow loses events, not watches, so the watches are reconciled in place rather than
+        removed and added again. Removing every watch queues an ``IN_IGNORED`` event per directory:
+        on a tree with more directories than ``fs.inotify.max_queued_events`` that overflows the
+        queue again, and each overflow would start another rebuild.
+        """
         with self._lock:
             if not self.is_active:
                 return
             if not self.is_recursive:
                 return
             logger.warning("Inotify queue overflowed; reconciling recursive watches below %r", self.path)
-            self._remove_callbacks(self._tree.watch_descriptors())
-            self._tree.root = None
             try:
-                self._add_all_callbacks(self.path)
+                self._reconcile_callbacks()
             except OSError:
-                logger.exception("Unable to rebuild recursive inotify watches below %r", self.path)
+                logger.exception("Unable to reconcile recursive inotify watches below %r", self.path)
 
     def on_event(self, event: InotifyEvent) -> None:
         """called for every event for each watch this callback is registered at."""
@@ -452,15 +461,64 @@ class InotifyWatchGroup(WatchCallback):
         :param path:
             Path to monitor
         """
+        for watch_path in self._paths_to_watch(path):
+            self._add_callback(watch_path)
+
+    def _paths_to_watch(self, path: bytes) -> Iterator[bytes]:
+        """Yield ``path`` and, when watching recursively, every directory below it."""
         is_dir = os.path.isdir(path)
-        self._add_callback(path)
+        yield path
         if is_dir and self.is_recursive:
             for root, dirnames, _ in os.walk(path, followlinks=self.follow_symlink):
                 for dirname in dirnames:
                     full_path = os.path.join(root, dirname)
                     if not self.follow_symlink and os.path.islink(full_path):
                         continue
-                    self._add_callback(full_path)
+                    yield full_path
+
+    def _mask_for_path(self, path: bytes) -> Mask:
+        """The event mask to register (or probe) a watch on ``path`` with.
+
+        The explicitly scheduled root is always followed, even when
+        follow_symlink is False: watching the symlink inode itself
+        (IN_DONT_FOLLOW) would never report entries created in the target
+        directory, so new subdirectories would go undiscovered. Symlinks
+        below the root keep honouring follow_symlink, and event paths keep
+        the symlink prefix via the watch tree.
+        """
+        if path == self.path and os.path.islink(path) and os.path.isdir(path):
+            return Mask(self.event_mask & ~InotifyConstants.IN_DONT_FOLLOW)
+        return self.event_mask
+
+    def _reconcile_callbacks(self) -> None:
+        """Match the watches to the tree without touching the ones that are still right.
+
+        ``inotify_add_watch`` on a watched directory returns its existing descriptor, so probing
+        each watched path shows which descriptors are still the kernel's. A watch whose path is
+        gone, or now holds another directory (deleted and created again while events were lost),
+        is removed. The walk then adds the directories that have no watch, and removes the
+        watches the walk no longer finds.
+        """
+        kept: dict[bytes, WatchDescriptor] = {}
+        stale: list[WatchDescriptor] = []
+        for path, wd in self._active_callbacks_by_path.items():
+            try:
+                if self._inotify_fd.watch_descriptor_for(path, self._mask_for_path(path)) == wd:
+                    kept[path] = wd
+                    continue
+            except OSError:
+                if path == self.path:
+                    raise
+            stale.append(wd)
+        if stale:
+            self._remove_callbacks(stale)
+        present = set()
+        for path in self._paths_to_watch(self.path):
+            present.add(path)
+            self._add_callback(path)  # a no-op for a directory that is still watched
+        gone = [wd for path, wd in kept.items() if path not in present]
+        if gone:
+            self._remove_callbacks(gone)
 
     def _add_callback(self, path: bytes) -> None:
         """Adds a callback for the given path to monitor events specified by the
@@ -471,8 +529,9 @@ class InotifyWatchGroup(WatchCallback):
         """
         if (existing := self._tree.find_node_by_path(path)) is not None and existing.wd != _INVALID_WD:
             return
+        event_mask = self._mask_for_path(path)
         try:
-            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id)
+            wd = self._inotify_fd.add_callback(path, event_mask, self._callback, self._id)
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
@@ -556,6 +615,25 @@ class InotifyEmitter(EventEmitter):
         if inotify is not None:
             inotify.deactivate()
 
+    def flush(self) -> None:
+        """Drain currently buffered kernel inotify events into the emitter's event queue."""
+        if (
+            threading.current_thread() is self
+            or self._inotify_fd.is_internal_thread()
+            or not self.should_keep_running()
+            or not self.is_alive()
+        ):
+            return
+        with self._lock:
+            inotify = self._inotify
+        if inotify is None:
+            return
+        self._inotify_fd.flush()
+        done = threading.Event()
+        if not inotify.enqueue_flush(done):
+            return
+        wait_for_flush(done, lambda: self.is_alive() and self.should_keep_running())
+
     def queue_events(self, timeout: Seconds) -> None:
         # Snapshot the watch group before the blocking read. Holding only a
         # local reference means on_thread_stop() can null self._inotify and
@@ -567,6 +645,9 @@ class InotifyEmitter(EventEmitter):
             return
         event = inotify.read_event()
         if event is None:
+            return
+        if isinstance(event, threading.Event):
+            event.set()
             return
         with self._lock:
             if self._inotify is None:
@@ -706,7 +787,9 @@ class InotifyEmitter(EventEmitter):
             elif cls in {DirAttribEvent, FileAttribEvent}:
                 event_mask = Mask(event_mask | InotifyConstants.IN_ATTRIB)
             elif cls in {DirDeletedEvent, FileDeletedEvent}:
-                event_mask = Mask(event_mask | InotifyConstants.IN_DELETE)
+                # A move out is reported as a deletion. Listen to both halves
+                # of a move so renames within the watch can still be paired.
+                event_mask = Mask(event_mask | InotifyConstants.IN_DELETE | InotifyConstants.IN_MOVE)
             elif cls is FileClosedEvent:
                 event_mask = Mask(event_mask | InotifyConstants.IN_CLOSE_WRITE)
             elif cls is FileClosedNoWriteEvent:

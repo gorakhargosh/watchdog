@@ -655,14 +655,21 @@ def test_move_nested_subdirectories_on_windows(
 ) -> None:
     mkdir(p("dir1/dir2/dir3"), parents=True)
     mkfile(p("dir1/dir2/dir3", "a"))
-    start_watching(path=p(""))
+    emitter = start_watching(path=p(""))
     # Ensure system clock advances past creation mtime so Windows NTFS sets
     # LastChangeTime > LastModificationTime, deterministically emitting DirAttribEvent.
     time.sleep(0.05)
     mv(p("dir1/dir2"), p("dir2"))
 
+    # ReadDirectoryChangesExW (Windows 10 1709+ / Server 2019+ on NTFS) provides
+    # FileAttributes for deleted entries, emitting DirDeletedEvent; legacy
+    # ReadDirectoryChangesW falls back to FileDeletedEvent. Inspect the reader's
+    # runtime mode explicitly rather than static API availability in case the volume fell back.
+    assert emitter._reader is not None  # noqa: SLF001
+    use_extended = emitter._reader._extended  # noqa: SLF001
+
     with events_checker() as ec:
-        ec.add(FileDeletedEvent, "dir1/dir2")
+        ec.add(DirDeletedEvent if use_extended else FileDeletedEvent, "dir1/dir2")
         ec.add(DirCreatedEvent, "dir2")
         ec.add(DirCreatedEvent, "dir2/dir3")
         ec.add(FileCreatedEvent, "dir2/dir3/a")
@@ -674,13 +681,12 @@ def test_move_nested_subdirectories_on_windows(
         ec.add(DirModifiedEvent)
         ec.allow_extra_events()
 
-    # Ensure system clock advances past creation mtime so Windows NTFS sets
-    # LastModificationTime >= LastChangeTime, deterministically emitting FileModifiedEvent.
-    time.sleep(0.05)
-    touch(p("dir2/dir3", "a"))
+    # Pass an explicit past timestamp so Windows NTFS ChangeTime (now) > LastModificationTime (1000)
+    # deterministically reports FileAttribEvent on both CPython and PyPy (see test_touch).
+    touch(p("dir2/dir3", "a"), (1000, 1000))
 
     with events_checker() as ec:
-        ec.add(FileModifiedEvent, "dir2/dir3/a")
+        ec.add(FileAttribEvent, "dir2/dir3/a")
 
 
 @pytest.mark.skipif(platform.is_bsd(), reason="BSD create another set of events for this test")
@@ -764,3 +770,24 @@ def test_chmod_dir(
     if platform.is_windows():
         # Reset write permissions to allow pytest fixture cleanup on Windows.
         chmod(p("dir1"), stat.S_IWRITE)
+
+
+def test_emitter_flush(
+    p: P, event_queue: TestEventQueue, start_watching: StartWatching, events_checker: EventsChecker
+) -> None:
+    emitter = start_watching()
+    mkfile(p("flushed_file"))
+    emitter.flush()
+    with events_checker() as ec:
+        ec.add(FileCreatedEvent, "flushed_file")
+        if not platform.is_darwin():
+            if not platform.is_windows():
+                ec.add(DirModifiedEvent, ".")
+            if platform.is_linux():
+                ec.add(FileOpenedEvent, "flushed_file")
+                ec.add(FileClosedEvent, "flushed_file")
+                ec.add(DirModifiedEvent, ".")
+    emitter.stop()
+    emitter.join(timeout=5)
+    # Safely does nothing after stop.
+    emitter.flush()
