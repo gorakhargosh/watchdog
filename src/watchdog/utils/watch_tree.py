@@ -88,7 +88,12 @@ class WatchTree(Generic[DescriptorT]):
             prefix = norm_root + sep
         if not norm_path.startswith(prefix) or os.path.isabs(norm_path) != os.path.isabs(norm_root):
             return None
-        return [p for p in norm_path[len(prefix) :].split(sep) if p]
+        if norm_path.startswith(sep) != norm_root.startswith(sep):
+            return None
+        parts = [p for p in norm_path[len(prefix) :].split(sep) if p]
+        if parts and parts[0] == os.pardir.encode():
+            return None
+        return parts
 
     def insert_node(self, path: bytes, wd: DescriptorT) -> DirNode[DescriptorT] | None:
         parts = self._relative_parts(path)
