@@ -47,7 +47,7 @@ jobs:
           fi
 
           echo "Adding $TARGET_USER for $TYPES"
-          npx @all-contributors/cli@7.2.1 add "$TARGET_USER" "$TYPES"
+          npx @all-contributors/cli@7.2.1 add "$TARGET_USER" "$TYPES" --no-commit
           npx @all-contributors/cli@7.2.1 generate
 
           echo "username=$TARGET_USER" >> "$GITHUB_OUTPUT"
