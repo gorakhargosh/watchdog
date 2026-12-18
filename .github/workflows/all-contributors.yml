@@ -25,12 +25,14 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Parse comment and run all-contributors CLI
         id: parse_comment
+        env:
+          COMMENT: ${{ github.event.comment.body }}
+          PRIVATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          COMMENT="${{ github.event.comment.body }}"
           # Extract target username and contributions from "@watchdog-bot please add @username for code,doc"
           TARGET_USER=$(echo "$COMMENT" | grep -oE '@[a-zA-Z0-9_-]+' | sed -n '2p' | tr -d '@')
           TYPES=$(echo "$COMMENT" | grep -oE 'for [a-zA-Z0-9_,-]+' | cut -d' ' -f2)
@@ -45,10 +47,10 @@ jobs:
           fi
 
           echo "Adding $TARGET_USER for $TYPES"
-          npx all-contributors-cli@7.0.4 add "$TARGET_USER" "$TYPES" || true
-          npx all-contributors-cli@7.0.4 generate
+          npx @all-contributors/cli@7.2.1 add "$TARGET_USER" "$TYPES"
+          npx @all-contributors/cli@7.2.1 generate
 
-          echo "username=$TARGET_USER" >> $GITHUB_OUTPUT
+          echo "username=$TARGET_USER" >> "$GITHUB_OUTPUT"
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
