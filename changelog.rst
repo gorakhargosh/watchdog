@@ -10,6 +10,7 @@ Changelog
 
 **Other Changes**
 
+- [inotify] Scheduling the same path more than once with different ``event_filter`` or ``follow_symlink`` values no longer narrows the events of the earlier watch: masks are merged with ``IN_MASK_ADD``. (`#1503 <https://github.com/gorakhargosh/watchdog/issues/1503>`__, thanks to @rahul05ranjan)
 - [fsevents] Emit ``EventsLostEvent`` (with a warning log) when macOS FSEvents reports dropped events or a required rescan (``MustScanSubDirs``, ``UserDropped``, ``KernelDropped``, or ``EventIdsWrapped``), matching ``InotifyObserver`` and ``WindowsApiObserver``. (`#124 <https://github.com/gorakhargosh/watchdog/issues/124>`__, thanks to @prateek-dagar)
 - [fsevents] Report direct child directory creation, deletion and moves out of a non-recursive watch. Events for entries deeper in the watched tree remain filtered. (`#1491 <https://github.com/gorakhargosh/watchdog/issues/1491>`__, thanks to @FFspiky)
 - [inotify] A watch whose ``event_filter`` names ``FileAttribEvent`` or ``DirAttribEvent`` delivers those events again — the two classes had no kernel-mask mapping, so an attribute change such as ``chmod`` delivered nothing while filtered on — and a filter naming ``DirModifiedEvent`` no longer misses a deleted directory (``IN_DELETE`` joined its mask). (`#1502 <https://github.com/gorakhargosh/watchdog/issues/1502>`__, thanks to @rahul05ranjan)

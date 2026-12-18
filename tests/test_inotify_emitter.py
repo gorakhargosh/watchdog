@@ -776,10 +776,10 @@ def test_add_callback_merges_masks_of_shared_watch(tmp_path) -> None:
         path = os.fsencode(tmp_path)
         narrow = Mask(InotifyConstants.IN_ATTRIB | InotifyConstants.IN_DONT_FOLLOW)
         wide = WATCHDOG_ALL_EVENTS
-        wd_narrow = inotify_fd.add_callback(path, narrow, DummyCallback(), CallbackId(1))
-        wd_wide = inotify_fd.add_callback(path, wide, DummyCallback(), CallbackId(2))
-        assert wd_wide == wd_narrow
-        watch = inotify_fd._watch_for_wd[wd_narrow]  # noqa: SLF001
+        wd_wide = inotify_fd.add_callback(path, wide, DummyCallback(), CallbackId(1))
+        wd_narrow = inotify_fd.add_callback(path, narrow, DummyCallback(), CallbackId(2))
+        assert wd_narrow == wd_wide
+        watch = inotify_fd._watch_for_wd[wd_wide]  # noqa: SLF001
         assert watch.mask == Mask(wide | narrow)
     finally:
         inotify_fd.stop()
@@ -808,8 +808,8 @@ def test_scheduling_same_path_with_different_filters_keeps_first_watch_events(tm
     observer = InotifyObserver()
     try:
         observer.schedule(HandlerAll(), watched, recursive=False)
-        observer.schedule(HandlerModified(), watched, recursive=False, event_filter=[FileModifiedEvent])
         observer.start()
+        observer.schedule(HandlerModified(), watched, recursive=False, event_filter=[FileModifiedEvent])
 
         file_b = watched / "b.txt"
         file_b.touch()
