@@ -723,3 +723,97 @@ def test_observe_with():
     assert observer.start.call_count == 1
     assert observer.stop.call_count == 1
     assert observer.join.call_count == 1
+
+
+def test_schedule_tricks_returns_handlers(tmp_path):
+    observer = Mock(spec=BaseObserver)
+    tricks = [{"watchdog.tricks.LoggerTrick": {"patterns": ["**/*.py"]}}]
+
+    handlers = watchmedo.schedule_tricks(observer, tricks, str(tmp_path), recursive=True)
+
+    assert len(handlers) == 1
+    assert isinstance(handlers[0], LoggerTrick)
+    assert observer.schedule.call_args[0][0] is handlers[0]
+
+
+def test_termination_signal_handlers_raise_and_restore():
+    termination_signals = {signal.SIGTERM, signal.SIGINT}
+    if hasattr(signal, "SIGHUP"):
+        termination_signals.add(signal.SIGHUP)
+    original_handlers = {signum: signal.getsignal(signum) for signum in termination_signals}
+
+    try:
+        with watchmedo._termination_signal_handlers():  # noqa: SLF001
+            for signum in termination_signals:
+                assert signal.getsignal(signum) is not original_handlers[signum]
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            with pytest.raises(WatchdogShutdownError):
+                handler(signal.SIGTERM, None)
+            # A requested shutdown neuters the signals so the cleanup
+            # cannot be interrupted by a second signal.
+            for signum in termination_signals:
+                assert signal.getsignal(signum) is signal.SIG_IGN
+    finally:
+        for signum, original_handler in original_handlers.items():
+            signal.signal(signum, original_handler)
+
+    # Without a shutdown request, the previous handlers are restored.
+    with watchmedo._termination_signal_handlers():  # noqa: SLF001
+        pass
+    for signum in termination_signals:
+        assert signal.getsignal(signum) is original_handlers[signum]
+
+
+def test_tricks_from_starts_and_stops_auto_restart_trick(tmp_path, capfd):
+    """Regression test for #609: tricks-from must manage the trick lifecycle.
+
+    An AutoRestartTrick loaded from a tricks file was never started (its
+    subprocess only appeared on the first matching event) and never stopped,
+    so terminating watchmedo left the subprocess running as an orphan.
+    """
+    script = make_dummy_script(tmp_path, n=10)
+    tricks_file = tmp_path / "tricks.yaml"
+    tricks_file.write_text(
+        "tricks:\n"
+        "- watchdog.tricks.AutoRestartTrick:\n"
+        f"    command: [{sys.executable!r}, {script!r}]\n"
+        '    patterns: ["**/*.py"]\n'
+    )
+    args = watchmedo.cli.parse_args(["tricks-from", str(tricks_file)])
+
+    scheduled_handlers = []
+    real_schedule_tricks = watchmedo.schedule_tricks
+
+    def recording_schedule_tricks(*call_args, **call_kwargs):
+        handlers = real_schedule_tricks(*call_args, **call_kwargs)
+        scheduled_handlers.extend(handlers)
+        return handlers
+
+    real_sleep = time.sleep
+    subprocess_was_running = False
+
+    def mocked_sleep(seconds):
+        nonlocal subprocess_was_running
+        if seconds == 1:
+            # The main loop is running: the trick subprocess must already
+            # have been started by tricks-from.
+            real_sleep(1.5)
+            handler = scheduled_handlers[0]
+            subprocess_was_running = handler.process is not None and handler.process.poll() is None
+            raise WatchdogShutdownError
+        real_sleep(seconds)
+
+    with (
+        patch.object(watchmedo, "schedule_tricks", recording_schedule_tricks),
+        patch("time.sleep", mocked_sleep),
+    ):
+        watchmedo.tricks_from(args)
+
+    assert subprocess_was_running
+    handler = scheduled_handlers[0]
+    assert isinstance(handler, AutoRestartTrick)
+    assert handler.process is None
+    cap = capfd.readouterr()
+    assert "+++++ 0" in cap.out
+    assert "+++++ 9" not in cap.out  # the subprocess was stopped, not orphaned
