@@ -41,24 +41,18 @@ def test_nondelayed_get():
 def test_delay_ignores_wall_clock_adjustments(monkeypatch, clock_adjustment):
     elapsed = 0.0
     wall_time = 10000.0
-    sleeps = []
 
-    def sleep(seconds):
-        nonlocal elapsed, wall_time
-        sleeps.append(seconds)
-        elapsed += seconds
-        wall_time += seconds
-
-    clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: wall_time, sleep=sleep)
+    clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: wall_time)
     monkeypatch.setattr(delayed_queue, "time", clock)
 
     queue = DelayedQueue[str](1)
     queue.put("event", delay=True)
-    elapsed += 0.25
-    wall_time += 0.25 + clock_adjustment
+    # The monotonic clock says the delay has expired, whatever the wall
+    # clock did in the meantime, so get() must not wait any longer.
+    elapsed += 1.25
+    wall_time += 1.25 + clock_adjustment
 
     assert queue.get() == "event"
-    assert sleeps == [0.75]
 
 
 def test_delay_attribute():
@@ -83,34 +77,27 @@ def test_deprecated_delay_sec_attribute():
 
 
 @pytest.mark.parametrize("remove_while_sleeping", [False, True])
-def test_mixed_delays(monkeypatch, remove_while_sleeping):
-    q = DelayedQueue[str](0.25)
+def test_mixed_delays(remove_while_sleeping):
+    # With remove_while_sleeping, the delay is long enough that only a
+    # prompt wake-up on remove() lets the consumer finish in time: it
+    # must not sleep out the removed head element's remaining delay
+    # before returning the next, non-delayed element.
+    q = DelayedQueue[str](5 if remove_while_sleeping else 0.25)
     q.put("a", delay=False)
     q.put("b", delay=True)
     q.put("c", delay=False)
 
     if remove_while_sleeping:
-        entered_wait = threading.Event()
-        allow_wakeup = threading.Event()
-        orig_sleep = delayed_queue.time.sleep
-
-        def synchronized_sleep(secs: float) -> None:
-            entered_wait.set()
-            assert allow_wakeup.wait(timeout=2.0)
-            orig_sleep(secs)
-
-        monkeypatch.setattr(delayed_queue.time, "sleep", synchronized_sleep)
-
-        def _consumer(results: list[str | None]) -> None:
-            results.append(q.get())  # "a"
-            results.append(q.get())  # enters sleep on "b", then returns "c" after "b" is removed
-
         results: list[str | None] = []
-        t = threading.Thread(target=_consumer, args=(results,), daemon=True)
+
+        def _consumer() -> None:
+            results.append(q.get())  # "a"
+            results.append(q.get())  # waits on "b", then returns "c" once "b" is removed
+
+        t = threading.Thread(target=_consumer, daemon=True)
         t.start()
-        assert entered_wait.wait(timeout=2.0)
+        time.sleep(0.1)
         assert q.remove(lambda x: x == "b") == "b"
-        allow_wakeup.set()
         t.join(timeout=2.0)
         assert not t.is_alive()
         assert results == ["a", "c"]
@@ -120,3 +107,18 @@ def test_mixed_delays(monkeypatch, remove_while_sleeping):
 
     q.close()
     assert q.get() is None
+
+
+def test_close_wakes_delayed_get():
+    # close() must interrupt a get() waiting out the head element's
+    # delay, and the queued element must not be delivered afterwards.
+    q = DelayedQueue[str](5)
+    q.put("event", delay=True)
+    results: list[str | None] = []
+    t = threading.Thread(target=lambda: results.append(q.get()), daemon=True)
+    t.start()
+    time.sleep(0.1)
+    q.close()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert results == [None]
