@@ -622,6 +622,15 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "phatstraws",
+      "name": "Phat",
+      "avatar_url": "https://avatars.githubusercontent.com/u/49126398?v=4",
+      "profile": "https://phatstraws.com/",
+      "contributions": [
+        "code"
+      ]
     }
   ],
   "contributorsPerLine": 7,

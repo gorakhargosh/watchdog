@@ -91,6 +91,7 @@
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/Zacharon"><img src="https://avatars.githubusercontent.com/u/113211893?v=4&size=70" width="70px" height="70px" alt="Zach"/><br /><sub><b>Zach</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=Zacharon" title="Tests">⚠️</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/sagaragas"><img src="https://avatars.githubusercontent.com/u/113566055?v=4&size=70" width="70px" height="70px" alt="Sagar Narayan"/><br /><sub><b>Sagar Narayan</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=sagaragas" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://vinuify.tech/"><img src="https://avatars.githubusercontent.com/u/164331435?v=4&size=70" width="70px" height="70px" alt="Vinod Guruswamy"/><br /><sub><b>Vinod Guruswamy</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=vinod-codes" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://phatstraws.com/"><img src="https://avatars.githubusercontent.com/u/49126398?v=4&size=70" width="70px" height="70px" alt="Phat"/><br /><sub><b>Phat</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=phatstraws" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>
