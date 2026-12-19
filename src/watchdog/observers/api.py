@@ -320,13 +320,15 @@ class EventDispatcher(BaseThread):
         return self._timeout
 
     def stop(self) -> None:
-        BaseThread.stop(self)
-        # Skip enqueueing stop_event if the dispatcher already finished its
-        # finally cleanup, otherwise stop_event stays queued as an unfinished task.
-        with self._drain_lock:
-            if not self._dispatcher_exited:
-                with contextlib.suppress(queue.Full):
-                    self.event_queue.put_nowait(EventDispatcher.stop_event)
+        try:
+            BaseThread.stop(self)
+        finally:
+            # A failing stop hook must still wake a dispatcher blocked in get().
+            # Once the dispatcher has exited, an extra sentinel would be left queued.
+            with self._drain_lock:
+                if not self._dispatcher_exited:
+                    with contextlib.suppress(queue.Full):
+                        self.event_queue.put_nowait(EventDispatcher.stop_event)
 
     @property
     def event_queue(self) -> EventQueue:

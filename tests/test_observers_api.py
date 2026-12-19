@@ -131,6 +131,35 @@ def test_event_dispatcher():
     event_dispatcher.join()
 
 
+def test_dispatcher_wakes_when_stop_hook_raises():
+    waiting = Event()
+    failure = RuntimeError("stop hook failed")
+
+    class BlockingDispatcher(EventDispatcher):
+        def dispatch_events(self, event_queue: EventQueue) -> None:
+            waiting.set()
+            event_queue.get()
+            event_queue.task_done()
+
+        def on_thread_stop(self) -> None:
+            raise failure
+
+    dispatcher = BlockingDispatcher()
+    dispatcher.start()
+    try:
+        assert waiting.wait(3)
+        with pytest.raises(RuntimeError) as exc_info:
+            dispatcher.stop()
+        assert exc_info.value is failure
+
+        dispatcher.join(timeout=1)
+        assert not dispatcher.is_alive()
+    finally:
+        if dispatcher.is_alive():
+            dispatcher.event_queue.put(EventDispatcher.stop_event)
+            dispatcher.join(timeout=3)
+
+
 @pytest.mark.parametrize("callback", ["on_any_event", "on_modified"])
 def test_dispatch_calls_exception_hook(callback):
     event = FileModifiedEvent("/foobar")
