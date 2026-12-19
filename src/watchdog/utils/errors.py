@@ -56,7 +56,7 @@ class ExceptionSource(StrEnum):
     """Raised on a backend emitter thread (e.g. OS watch or network share error)."""
 
     OBSERVER = "observer"
-    """Reserved for observer-managed work (e.g. startup scan or teardown); not yet routed by BaseObserver."""
+    """Raised during observer-managed work (e.g. startup ``emit_existing`` scan or flush)."""
 
 
 def is_recoverable_error(exc: Exception) -> bool:
