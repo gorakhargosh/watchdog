@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 import warnings
 from queue import Queue
@@ -211,3 +212,67 @@ def test_event_debouncer_zero_interval(monkeypatch):
         debouncer.stop()
         debouncer.join(5)
     assert not debouncer.is_alive()
+
+
+def test_event_debouncer_callback_exception_does_not_kill_thread(caplog):
+    calls = Queue()
+    e1 = FileModifiedEvent("/some/path1")
+    e2 = FileModifiedEvent("/some/path2")
+
+    def callback(events):
+        calls.put(events)
+        if events == [e1]:
+            error = "boom"
+            raise RuntimeError(error)
+
+    debouncer = EventDebouncer(0, callback)
+    debouncer.start()
+    try:
+        with caplog.at_level(logging.ERROR, logger="watchdog.utils.event_debouncer"):
+            debouncer.handle_event(e1)
+            assert calls.get(timeout=5) == [e1]
+            # The raising callback must be logged, not kill the thread:
+            # the next batch is still delivered.
+            debouncer.handle_event(e2)
+            assert calls.get(timeout=5) == [e2]
+        assert debouncer.is_alive()
+        assert "Error in EventDebouncer callback" in caplog.text
+    finally:
+        debouncer.stop()
+        debouncer.join(5)
+    assert not debouncer.is_alive()
+
+
+def test_event_debouncer_handle_event_does_not_block_during_callback():
+    callback_started = threading.Event()
+    release_callback = threading.Event()
+    calls = Queue()
+    e1 = FileModifiedEvent("/some/path1")
+    e2 = FileModifiedEvent("/some/path2")
+
+    def callback(events):
+        if events == [e1]:
+            callback_started.set()
+            release_callback.wait(5)
+        calls.put(events)
+
+    debouncer = EventDebouncer(0, callback)
+    debouncer.start()
+    producer = threading.Thread(target=debouncer.handle_event, args=(e2,))
+    try:
+        debouncer.handle_event(e1)
+        assert callback_started.wait(5)
+        # The callback runs without the condition held, so producers are
+        # not blocked for its whole duration; e2 forms the next batch.
+        producer.start()
+        producer.join(5)
+        assert not producer.is_alive()
+    finally:
+        release_callback.set()
+        if producer.ident is not None:
+            producer.join(5)
+        debouncer.stop()
+        debouncer.join(5)
+    assert not debouncer.is_alive()
+    assert calls.get(timeout=5) == [e1]
+    assert calls.get(timeout=5) == [e2]
