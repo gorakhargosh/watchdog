@@ -766,11 +766,11 @@ class InotifyEmitter(EventEmitter):
             event_mask = Mask(event_mask | InotifyConstants.IN_CREATE | InotifyConstants.IN_MOVE)
 
         for cls in self._event_filter:
-            if cls in {DirMovedEvent, FileMovedEvent}:
+            if issubclass(DirMovedEvent, cls) or issubclass(FileMovedEvent, cls):
                 event_mask = Mask(event_mask | InotifyConstants.IN_MOVE)
-            elif cls in {DirCreatedEvent, FileCreatedEvent}:
+            if issubclass(DirCreatedEvent, cls) or issubclass(FileCreatedEvent, cls):
                 event_mask = Mask(event_mask | InotifyConstants.IN_MOVE | InotifyConstants.IN_CREATE)
-            elif cls is DirModifiedEvent:
+            if issubclass(DirModifiedEvent, cls):
                 event_mask = Mask(
                     event_mask
                     | (
@@ -782,19 +782,19 @@ class InotifyEmitter(EventEmitter):
                         | InotifyConstants.IN_DELETE
                     )
                 )
-            elif cls is FileModifiedEvent:
+            if issubclass(FileModifiedEvent, cls):
                 event_mask = Mask(event_mask | InotifyConstants.IN_ATTRIB | InotifyConstants.IN_MODIFY)
-            elif cls in {DirAttribEvent, FileAttribEvent}:
+            if issubclass(DirAttribEvent, cls) or issubclass(FileAttribEvent, cls):
                 event_mask = Mask(event_mask | InotifyConstants.IN_ATTRIB)
-            elif cls in {DirDeletedEvent, FileDeletedEvent}:
+            if issubclass(DirDeletedEvent, cls) or issubclass(FileDeletedEvent, cls):
                 # A move out is reported as a deletion. Listen to both halves
                 # of a move so renames within the watch can still be paired.
                 event_mask = Mask(event_mask | InotifyConstants.IN_DELETE | InotifyConstants.IN_MOVE)
-            elif cls is FileClosedEvent:
+            if issubclass(FileClosedEvent, cls):
                 event_mask = Mask(event_mask | InotifyConstants.IN_CLOSE_WRITE)
-            elif cls is FileClosedNoWriteEvent:
+            if issubclass(FileClosedNoWriteEvent, cls):
                 event_mask = Mask(event_mask | InotifyConstants.IN_CLOSE_NOWRITE)
-            elif cls is FileOpenedEvent:
+            if issubclass(FileOpenedEvent, cls):
                 event_mask = Mask(event_mask | InotifyConstants.IN_OPEN)
 
         return event_mask
