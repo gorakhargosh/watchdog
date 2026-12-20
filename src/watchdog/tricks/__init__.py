@@ -341,9 +341,9 @@ class AutoRestartTrick(Trick):
                 return
             self._is_trick_stopping = True
 
-        # Stop the debouncer outside the stopping lock: its thread invokes
-        # `_restart_process()` while holding its own condition, so acquiring
-        # both locks in the opposite order here could deadlock.
+        # Stop the debouncer outside the stopping lock: its thread may be
+        # inside `_restart_process()` waiting for that lock, so holding it
+        # here while stopping the debouncer could deadlock.
         if self.event_debouncer is not None:
             self.event_debouncer.stop()
 
