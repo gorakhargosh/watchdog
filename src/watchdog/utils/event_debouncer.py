@@ -101,32 +101,41 @@ class EventDebouncer(BaseThread):
     def time_to_flush(self, started: float) -> bool:
         return time.monotonic() - started > self.debounce_interval
 
+    def _deliver(self, events: list[FileSystemEvent]) -> None:
+        # A failing callback must not kill this thread: later batches would
+        # accumulate in ``_events`` and never be delivered. Log and keep going,
+        # matching how handler dispatch isolates exceptions per event.
+        try:
+            self.events_callback(events)
+        except Exception:
+            logger.exception("Error in EventDebouncer callback")
+
     def run(self) -> None:
         """Runs the event loop that waits for incoming filesystem events and triggers
         the callback once the debounce interval has passed."""
-        with self._cond:
-            while self.should_keep_running():
+        while True:
+            with self._cond:
                 # Wait for first event (or shutdown).
                 while self.should_keep_running() and not self._events:
                     self._cond.wait()
 
-                if not self.should_keep_running():
-                    break
-
-                if self.debounce_interval:
+                if self.should_keep_running() and self.debounce_interval:
                     started = time.monotonic()
                     while self.should_keep_running():
                         timed_out = not self._cond.wait(timeout=self.debounce_interval)
                         if timed_out or self.time_to_flush(started):
                             break
 
-                if self._events:
-                    events = self._events
-                    self._events = []
-                    self.events_callback(events)
-
-            # Send any events accrued before leaving
-            if self._events:
+                # Take the pending batch, including any events accrued before
+                # a stop, and deliver it below without holding the condition:
+                # a slow callback (e.g. restarting a process) must not block
+                # handle_event() or stop() for its whole duration.
                 events = self._events
                 self._events = []
-                self.events_callback(events)
+
+            if events:
+                self._deliver(events)
+
+            with self._cond:
+                if not self.should_keep_running() and not self._events:
+                    break
