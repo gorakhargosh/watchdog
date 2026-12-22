@@ -82,3 +82,17 @@ A common task is to keep a busy directory (such as a ``Downloads`` folder) tidy 
 .. literalinclude:: examples/file_organizer.py
    :language: python
    :linenos:
+
+Offloading Work to a Process Pool
+---------------------------------
+Event handlers run on the observer's dispatch thread, so CPU-heavy work in a
+handler delays every later event. Hand that work to a
+:class:`concurrent.futures.ProcessPoolExecutor` instead: the handler only
+submits the job, worker processes compute the result (a file checksum in this
+example), and a callback logs it when it is ready::
+
+    python process_pool.py /path/to/directory
+
+.. literalinclude:: examples/process_pool.py
+   :language: python
+   :linenos:
