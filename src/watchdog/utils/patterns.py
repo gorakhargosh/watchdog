@@ -46,12 +46,14 @@ def _full_match(path: PurePath, pattern: str) -> bool:
         # if/when we can pin a release to python >= 3.13
         # Construct a pathlib object using the same class as the path to get the
         # same pattern path separator when constructing the regex
-        normalized_pattern = str(type(path)(pattern))
+        pure_pattern = type(path)(pattern)
+        # `str()` of an empty path is ".", `full_match()` uses "" so that `*` does not match it.
+        normalized_pattern = str(pure_pattern) if pure_pattern.parts else ""
         regex = translate(normalized_pattern, recursive=True, include_hidden=True, seps=_get_sep(path))
         # `PureWindowsPath.full_match()` is case-insensitive, `re` is not, so ask for it explicitly.
         flags = re.IGNORECASE if isinstance(path, PureWindowsPath) else 0
         reobj = re.compile(regex, flags)
-        return bool(reobj.match(str(path)))
+        return bool(reobj.match(str(path) if path.parts else ""))
 
 
 def _match_path(
