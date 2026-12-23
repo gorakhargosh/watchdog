@@ -1225,3 +1225,58 @@ def test_flush_pending_and_init_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         emitter.stop()
         emitter.join(timeout=2.0)
+
+
+@pytest.mark.parametrize(("winerror", "recoverable"), [(2, False), (64, True)])
+def test_reader_error_reaches_on_exception(
+    monkeypatch: pytest.MonkeyPatch, winerror: int, *, recoverable: bool
+) -> None:
+    """An error ending the reader thread must be reported to the handler and stop the emitter."""
+    error = ctypes.WinError(winerror)
+
+    def fail(*_args: Any) -> None:
+        raise error
+
+    # ERROR_FILE_NOT_FOUND: the directory cannot be opened. ERROR_NETNAME_DELETED: a read fails later on.
+    failing_call = "_get_directory_handle" if winerror == 2 else "ReadDirectoryChangesW"
+    _FakeWinEvents().patch_winapi(monkeypatch, **{failing_call: fail})
+
+    reported: list[tuple[Exception, bool]] = []
+    called = threading.Event()
+
+    class Handler(FileSystemEventHandler):
+        def on_exception(self, _event: Any, exc: Exception, *, recoverable: bool, **_kwargs: Any) -> None:
+            reported.append((exc, recoverable))
+            called.set()
+
+    observer = WindowsApiObserver(timeout=0.1)
+    watch = observer.schedule(Handler(), temp_dir)
+    (emitter,) = observer.emitters
+    observer.start()
+    try:
+        assert called.wait(5)
+        emitter.join(5)
+        assert not emitter.is_alive()
+        assert observer.exceptions == {watch: error}
+    finally:
+        observer.stop()
+        observer.join(5)
+    assert reported == [(error, recoverable)]
+
+
+def test_get_events_returns_collected_events_before_reader_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+    buffer = struct.pack("<III", 0, FILE_ACTION_CREATED, 2) + "a".encode("utf-16-le")
+    error = OSError("read failed")
+
+    def run() -> None:
+        reader._buf_queue.put((buffer, False))  # noqa: SLF001
+        reader._buf_queue.put(None)  # noqa: SLF001
+        raise error
+
+    monkeypatch.setattr(reader, "_run", run)
+    reader._run_thread()  # noqa: SLF001
+
+    assert reader.get_events(0.1) == [WinAPINativeEvent(FILE_ACTION_CREATED, "a")]
+    with pytest.raises(OSError, match="read failed"):
+        reader.get_events(0.1)

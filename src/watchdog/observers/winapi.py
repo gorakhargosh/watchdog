@@ -780,7 +780,9 @@ class DirectoryChangeReader:
         self._should_stop = False
         # SimpleQueue avoids unnecessary task tracking and condition-variable overhead
         # for this unbounded producer-consumer queue.
-        self._buf_queue: queue.SimpleQueue[tuple[bytes, bool] | threading.Event | None] = queue.SimpleQueue()
+        self._buf_queue: queue.SimpleQueue[tuple[bytes, bool] | threading.Event | Exception | None] = (
+            queue.SimpleQueue()
+        )
         self._pending_flushes: list[threading.Event] = []
         self._lock = threading.Lock()
         self._extended = ReadDirectoryChangesExW is not None
@@ -1025,12 +1027,25 @@ class DirectoryChangeReader:
             # returns immediately instead of waiting for the full emitter timeout.
             self._buf_queue.put(None)
 
+    def _run_thread(self) -> None:
+        """Run the reader, handing an unexpected error over to the ``get_events()`` caller.
+
+        An error left to end this thread would never reach the emitter, which would keep
+        waiting for buffers that cannot arrive anymore.
+        """
+        try:
+            self._run()
+        except Exception as e:
+            # Queued after the None put by _run(), so get_events() first returns
+            # the events it has already collected.
+            self._buf_queue.put(e)
+
     def start(self) -> None:
         with self._lock:
             assert self._reader_thread is None
             if self._should_stop:
                 return  # stop already called, do not start
-            self._reader_thread = threading.Thread(target=self._run, daemon=True)
+            self._reader_thread = threading.Thread(target=self._run_thread, daemon=True)
         self._reader_thread.start()
         # Wait for empty bytes object, indicating reader thread has started.
         # This reduces the time window between this method returning and the
@@ -1118,6 +1133,8 @@ class DirectoryChangeReader:
             if item is None:
                 # Reader thread exited (stop() or fatal error): return immediately.
                 break
+            if isinstance(item, Exception):
+                raise item
             if isinstance(item, threading.Event):
                 flushes.append(item)
                 # Drain any buffers/markers already queued without blocking, then
@@ -1129,6 +1146,7 @@ class DirectoryChangeReader:
                         break
                     if extra is None:
                         break
+                    assert not isinstance(extra, Exception)  # always queued after None
                     if isinstance(extra, threading.Event):
                         flushes.append(extra)
                     else:
