@@ -130,6 +130,7 @@ class SkipRepeatsQueue(queue.Queue):
 
     def _get(self) -> Any:
         item = super()._get()
-        if item is self._last_item:
+        # The same object can occur at both ends with other items in between.
+        if not self._qsize():
             self._last_item = _EMPTY
         return item
