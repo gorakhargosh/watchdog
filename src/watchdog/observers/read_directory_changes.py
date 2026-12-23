@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_NAMED_PIPE_ROOTS = ("\\\\.\\pipe\\", "\\\\?\\pipe\\")
+
 
 def _is_directory(winapi_event: WinAPINativeEvent, path: str) -> bool:
     """Return whether ``winapi_event`` refers to a directory.
@@ -42,9 +44,16 @@ def _is_directory(winapi_event: WinAPINativeEvent, path: str) -> bool:
     Prefer ``FileAttributes`` from ``ReadDirectoryChangesExW`` to avoid
     racy per-event ``os.path.isdir()`` syscalls; fall back to ``os.path.isdir()``
     when ``ReadDirectoryChangesW`` is used or attributes are unavailable.
+
+    Events for named pipes carry no attributes, but a pipe is never a directory.
+    It must not reach ``os.path.isdir()``, which opens the path: that connects to
+    the pipe as a client and takes the instance its server is waiting on.
     """
     if winapi_event.is_directory is not None:
         return winapi_event.is_directory
+    normalized = path.replace("/", "\\").lower()
+    if normalized.startswith(_NAMED_PIPE_ROOTS) and normalized not in _NAMED_PIPE_ROOTS:
+        return False
     return os.path.isdir(path)
 
 
