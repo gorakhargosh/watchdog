@@ -641,8 +641,10 @@ class BaseObserver(EventDispatcher):
 
             watch = ObservedWatch(path, recursive=recursive, event_filter=event_filter, follow_symlink=follow_symlink)
 
-            # If we don't have an emitter for this watch already, create it.
-            if watch not in self._emitter_for_watch:
+            # If we don't have a working emitter for this watch already, create it. One that
+            # stopped itself (its directory was deleted) or raised emits nothing any more.
+            old = self._emitter_for_watch.get(watch)
+            if old is None or not old.should_keep_running() or old.exception is not None:
                 emitter = self._emitter_class(
                     self.event_queue,
                     watch,
@@ -650,6 +652,8 @@ class BaseObserver(EventDispatcher):
                     event_filter=event_filter,
                     **self._emitter_kwargs,
                 )
+                if old is not None:
+                    self._remove_emitter(old)
                 # Register the emitter and its exit hook before starting so an
                 # immediate failure in run() always sees a registered emitter.
                 self._add_emitter(emitter)
@@ -658,6 +662,8 @@ class BaseObserver(EventDispatcher):
                         emitter.start()
                 except BaseException:
                     self._remove_emitter(emitter)
+                    if old is not None:
+                        self._add_emitter(old)  # so that unschedule() still works
                     raise
             self._add_handler_for_watch(event_handler, watch)
             self._watches.add(watch)

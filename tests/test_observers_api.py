@@ -21,6 +21,7 @@ from watchdog.events import (
     PatternMatchingEventHandler,
 )
 from watchdog.observers.api import BaseObserver, EventDispatcher, EventEmitter, EventQueue, ObservedWatch
+from watchdog.observers.polling import PollingObserver
 
 if TYPE_CHECKING:
     from watchdog.events import FileSystemEvent
@@ -976,3 +977,79 @@ def test_emitter_exit_lock_order() -> None:
     finally:
         obs_unsched.stop()
         obs_unsched.join(timeout=2.0)
+
+
+class _Recorder(FileSystemEventHandler):
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        self.found = Event()
+
+    def on_created(self, event: FileSystemEvent) -> None:
+        self.seen.append(str(event.src_path))
+        self.found.set()
+
+
+def _delete_and_wait(watched: Path, observer: BaseObserver) -> EventEmitter:
+    (emitter,) = observer.emitters
+    watched.rmdir()
+    emitter.join(5)
+    assert not emitter.is_alive()
+    return emitter
+
+
+def test_schedule_again_after_the_watched_directory_was_deleted(tmp_path: Path) -> None:
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    first, second = _Recorder(), _Recorder()
+    observer = PollingObserver(timeout=0.05)
+    watch = observer.schedule(first, watched)
+    observer.start()
+    try:
+        _delete_and_wait(watched, observer)
+        watched.mkdir()
+        assert observer.schedule(second, watched) == watch
+        (watched / "new.txt").touch()
+        assert first.found.wait(5)
+        assert second.found.wait(5)
+        assert first.seen == second.seen == [str(watched / "new.txt")]
+    finally:
+        observer.stop()
+        observer.join(5)
+
+
+def test_schedule_that_fails_keeps_the_stopped_watch(tmp_path: Path) -> None:
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    observer = PollingObserver(timeout=0.05)
+    watch = observer.schedule(FileSystemEventHandler(), watched)
+    observer.start()
+    try:
+        _delete_and_wait(watched, observer)
+        with pytest.raises(FileNotFoundError):
+            observer.schedule(FileSystemEventHandler(), watched)
+        observer.unschedule(watch)
+        assert not observer.emitters
+    finally:
+        observer.stop()
+        observer.join(5)
+
+
+def test_schedule_replaces_an_emitter_that_raised() -> None:
+    class FailingEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            raise OSError("boom")
+
+    observer = BaseObserver(FailingEmitter)
+    watch = observer.schedule(FileSystemEventHandler(), ".")
+    observer.start()
+    try:
+        (failed,) = observer.emitters
+        failed.join(5)
+        assert failed.exception is not None
+        observer.schedule(FileSystemEventHandler(), ".")
+        (emitter,) = observer.emitters
+        assert emitter is not failed
+        observer.unschedule(watch)
+    finally:
+        observer.stop()
+        observer.join(5)
