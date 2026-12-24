@@ -1225,3 +1225,63 @@ def test_flush_pending_and_init_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         emitter.stop()
         emitter.join(timeout=2.0)
+
+
+def test_reader_keeps_queued_events_when_its_thread_exits():
+    """The last events must survive the reader thread exiting before they are read."""
+    watched = mkdtemp()
+    reader = DirectoryChangeReader(watched, recursive=True)
+    reader.start()
+    thread = reader._reader_thread  # noqa: SLF001
+    os.rmdir(watched)
+    thread.join(5)
+    assert not thread.is_alive()
+    assert reader.get_events(0) == [WinAPINativeEvent(FILE_ACTION_DELETED_SELF, ".")]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_renamed_root_stops_the_emitter(busy, event_queue):
+    """A renamed watched directory must not keep reporting events under its old path."""
+    base = mkdtemp()
+    watched = os.path.join(base, "watched")
+    moved = os.path.join(base, "moved")
+    os.mkdir(watched)
+    emitter = WindowsApiEmitter(event_queue, ObservedWatch(watched, recursive=True), timeout=0.2)
+    emitter.start()
+    try:
+        os.rename(watched, moved)
+        os.mkdir(watched)  # an atomic replacement, as a build tool does it
+        deadline = monotonic() + 5
+        changes = 0
+        while emitter.should_keep_running() and monotonic() < deadline:
+            if busy:  # changes that arrive more often than the wait times out
+                changes += 1
+                mkdir(os.path.join(moved, str(changes)))
+            sleep(0.1)
+        assert not emitter.should_keep_running()
+        emitter.join(5)
+
+        events = []
+        while not event_queue.empty():
+            events.append(event_queue.get()[0])
+        assert events[-1] == DirDeletedEvent(watched)
+    finally:
+        emitter.stop()
+        rm(base, recursive=True)
+
+
+def test_case_only_rename_of_root_keeps_watching(event_queue):
+    base = mkdtemp()
+    watched = os.path.join(base, "watched")
+    os.mkdir(watched)
+    emitter = WindowsApiEmitter(event_queue, ObservedWatch(watched, recursive=True), timeout=0.2)
+    emitter.start()
+    try:
+        os.rename(watched, os.path.join(base, "WATCHED"))
+        sleep(winapi.ROOT_CHECK_INTERVAL_MS / 1000 + 0.5)
+        assert emitter.should_keep_running()
+        mkdir(os.path.join(watched, "new"))
+        assert event_queue.get(timeout=5)[0] == DirCreatedEvent(os.path.join(watched, "new"))
+    finally:
+        emitter.stop()
+        rm(base, recursive=True)
