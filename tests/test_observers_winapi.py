@@ -1264,19 +1264,66 @@ def test_reader_error_reaches_on_exception(
     assert reported == [(error, recoverable)]
 
 
-def test_get_events_returns_collected_events_before_reader_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    reader = DirectoryChangeReader(temp_dir, recursive=False)
-    buffer = struct.pack("<III", 0, FILE_ACTION_CREATED, 2) + "a".encode("utf-16-le")
+@pytest.mark.parametrize("flush", [False, True])
+def test_get_events_returns_collected_events_before_reader_error(
+    monkeypatch: pytest.MonkeyPatch, *, flush: bool
+) -> None:
+    """Events read before the failure must survive the teardown of the real reader thread."""
+    fake_events = _FakeWinEvents()
     error = OSError("read failed")
+    record = struct.pack("<III", 0, FILE_ACTION_CREATED, 2) + "a".encode("utf-16-le")
+    reads = 0
+    release = threading.Event()
 
-    def run() -> None:
-        reader._buf_queue.put((buffer, False))  # noqa: SLF001
-        reader._buf_queue.put(None)  # noqa: SLF001
-        raise error
+    def read(_handle: Any, event_buffer: Any, *args: Any) -> bool:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            assert release.wait(5)
+            raise error
+        ctypes.memmove(event_buffer, record, len(record))
+        fake_events.set(args[4]._obj.hEvent)  # noqa: SLF001
+        return True
 
-    monkeypatch.setattr(reader, "_run", run)
+    def get_result(_handle: Any, _ov_ptr: Any, transferred_ptr: Any, _wait: Any) -> bool:
+        transferred_ptr._obj.value = len(record)  # noqa: SLF001
+        return True
+
+    fake_events.patch_winapi(monkeypatch, ReadDirectoryChangesW=read, GetOverlappedResult=get_result)
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+    reader._extended = False  # noqa: SLF001
+    reader.start()
+    done = threading.Event()
+    try:
+        if flush:
+            assert reader.enqueue_flush(done)
+        release.set()
+        thread = reader._reader_thread  # noqa: SLF001
+        assert thread is not None
+        thread.join(5)
+        assert not thread.is_alive()
+
+        assert reader.get_events(0.1) == [WinAPINativeEvent(FILE_ACTION_CREATED, "a")]
+        with pytest.raises(OSError, match="read failed"):
+            reader.get_events(0.1)
+        assert done.is_set() is flush
+    finally:
+        reader.stop()
+
+
+def test_reader_error_during_stop_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read failing because stop() is tearing the reader down is not an emitter error."""
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+
+    def read(*_args: Any) -> None:
+        reader._should_stop = True  # noqa: SLF001  # stop() is called while the read is in flight
+        msg = "handle closed"
+        raise OSError(msg)
+
+    _FakeWinEvents().patch_winapi(monkeypatch, ReadDirectoryChangesW=read)
+    reader._extended = False  # noqa: SLF001
     reader._run_thread()  # noqa: SLF001
 
-    assert reader.get_events(0.1) == [WinAPINativeEvent(FILE_ACTION_CREATED, "a")]
-    with pytest.raises(OSError, match="read failed"):
-        reader.get_events(0.1)
+    # Nothing is left in the queue that would reach on_exception().
+    assert reader.get_events(0.1) == []
+    assert reader.get_events(0.1) == []
