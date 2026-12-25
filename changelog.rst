@@ -10,6 +10,7 @@ Changelog
 
 **Other Changes**
 
+- [ci] Build ``manylinux_2_17_riscv64`` and ``musllinux_1_1_riscv64`` pure-Python wheels in the distribution builder workflow.
 - [ci] Build ``musllinux_1_1_*`` pure-Python wheels (``x86_64``, ``aarch64``, ``i686``, ``ppc64le``, ``s390x``, ``armv7l``) in the distribution builder workflow. (`#1517 <https://github.com/gorakhargosh/watchdog/pull/1517>`__, thanks to @dianatofficial)
 - [core] The ``ShellCommandTrick`` command is now parsed with ``shlex`` and executed without a shell (``shell=False``) by default, preventing shell injection through file names. As a consequence, shell operators (``;``, ``&&``, ``|``, ``>``, ``$(...)``) used in the command are no longer interpreted. On Windows, paths substituted into the command are quoted so that file names containing spaces arrive as a single argument. When no command is set, events are printed directly instead of spawning an ``echo`` subprocess. Passing an explicit ``shell_executable`` keeps the previous behaviour of interpreting the command in that shell. (`#1181 <https://github.com/gorakhargosh/watchdog/issues/1181>`__, `#1163 <https://github.com/gorakhargosh/watchdog/issues/1163>`__, thanks to @Skeletor-Pirate)
 - [inotify] Scheduling the same path more than once with different ``event_filter`` or ``follow_symlink`` values no longer narrows the events of the earlier watch: masks are merged with ``IN_MASK_ADD``. (`#1503 <https://github.com/gorakhargosh/watchdog/issues/1503>`__, thanks to @rahul05ranjan)
