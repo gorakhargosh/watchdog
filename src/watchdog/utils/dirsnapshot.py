@@ -40,6 +40,7 @@ from stat import S_ISDIR
 from typing import TYPE_CHECKING
 
 from watchdog.utils import platform
+from watchdog.utils.errors import is_recoverable_error
 from watchdog.utils.statx import get_statx_birthtime_ns, is_statx_available
 
 if TYPE_CHECKING:
@@ -384,7 +385,9 @@ class DirectorySnapshot:
         recursive: bool = True,
         stat: Callable[[str], os.stat_result] = os.stat,
         listdir: Callable[[str | None], Iterator[os.DirEntry]] = os.scandir,
+        _raise_on_transient_stat_error: bool = False,
     ) -> None:
+        self._raise_on_transient_stat_error = _raise_on_transient_stat_error
         self.recursive = recursive
         self.stat = stat
         self.listdir = listdir
@@ -447,10 +450,16 @@ class DirectorySnapshot:
 
         entries = []
         for p in paths:
-            with contextlib.suppress(OSError):
+            try:
                 entry = (p, self.stat(p))
-                entries.append(entry)
-                yield entry
+            except OSError as exc:
+                # A transient failure would make a whole subtree appear deleted.
+                # Keep skipping entries that vanished between listdir and stat.
+                if self._raise_on_transient_stat_error and is_recoverable_error(exc):
+                    raise
+                continue
+            entries.append(entry)
+            yield entry
 
         if self.recursive:
             for path, st in entries:
