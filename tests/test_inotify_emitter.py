@@ -822,6 +822,9 @@ def test_add_callback_merges_masks_of_shared_watch(tmp_path) -> None:
         def on_events_lost(self) -> None:
             pass
 
+        def on_error(self, error: Exception) -> None:
+            pass
+
     inotify_fd = InotifyFD()
     try:
         path = os.fsencode(tmp_path)
@@ -1233,6 +1236,63 @@ def test_flush_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
         t.join(timeout=5)
         assert not t.is_alive()
     finally:
+        inotify_fd.stop()
+        inotify_fd.join(timeout=5)
+        assert not inotify_fd.is_alive()
+
+
+@pytest.mark.parametrize("failure_mode", ["reader", "dispatcher"])
+def test_inotify_fd_fatal_error_reaches_observer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
+    """Fatal InotifyFD reader/dispatcher errors fail registered emitters and reach on_exception()."""
+    inotify_fd = InotifyFD()
+    boom = OSError("simulated inotify failure")
+    reported: list[tuple[Exception, bool]] = []
+    called = Event()
+    ready = Event()
+
+    class Handler(FileSystemEventHandler):
+        def on_exception(self, _event: object, exc: Exception, *, recoverable: bool, **_kwargs: object) -> None:
+            reported.append((exc, recoverable))
+            called.set()
+
+    def _fail_read(_size: int, timeout_ms: int | None = None) -> bytes:
+        ready.wait(timeout=5)
+        raise boom
+
+    def _fail_dispatch(_event: InotifyEvent) -> None:
+        raise boom
+
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    if failure_mode == "reader":
+        monkeypatch.setattr(inotify_fd, "_read_event_buffer", _fail_read)
+    else:
+        monkeypatch.setattr(inotify_fd, "handle_event", _fail_dispatch)
+
+    inotify_fd.start()
+    watch = ObservedWatch(str(tmp_path), recursive=False)
+    observer = InotifyObserver(timeout=0.1)
+    emitter = InotifyEmitter(observer.event_queue, watch, timeout=0.1, inotify_fd=inotify_fd)
+    observer._add_emitter(emitter)  # noqa: SLF001
+    observer._add_handler_for_watch(Handler(), watch)  # noqa: SLF001
+    observer._watches.add(watch)  # noqa: SLF001
+    observer.start()
+    try:
+        ready.set()
+        if failure_mode == "dispatcher":
+            (tmp_path / "trigger.txt").write_text("x")
+        assert called.wait(timeout=5)
+        emitter.join(timeout=5)
+        assert not emitter.is_alive()
+        assert observer.exceptions == {watch: boom}
+        assert reported == [(boom, False)]
+    finally:
+        ready.set()
+        observer.stop()
+        observer.join(timeout=5)
         inotify_fd.stop()
         inotify_fd.join(timeout=5)
         assert not inotify_fd.is_alive()

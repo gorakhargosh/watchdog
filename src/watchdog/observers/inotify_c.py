@@ -191,6 +191,10 @@ class WatchCallback(Protocol):
         """Called after :meth:`on_queue_overflow` has returned for every callback."""
         ...
 
+    def on_error(self, error: Exception) -> None:
+        """Called when the underlying :class:`InotifyFD` thread fails with ``error``."""
+        ...
+
 
 @dataclass
 class Watch:
@@ -269,6 +273,7 @@ class InotifyFD(BaseThread):
         # absorbs bursts without IN_Q_OVERFLOW (grows if producer permanently outpaces dispatch).
         self._raw_queue: SimpleQueue[bytes | threading.Event] = SimpleQueue()
         self._dispatch_error: BaseException | None = None
+        self._error: Exception | None = None
         self._dispatch_thread: threading.Thread | None = None
 
     @classmethod
@@ -368,6 +373,27 @@ class InotifyFD(BaseThread):
             flush_pipe.disable()
         wake_queued_flushes(self._raw_queue)
 
+    def _unique_callbacks_locked(self) -> tuple[WatchCallback, ...]:
+        """Return deduplicated registered callbacks; caller must hold ``self._lock``."""
+        return tuple(
+            {
+                id(callback): callback for watch in self._watch_for_wd.values() for callback in watch.callbacks.values()
+            }.values()
+        )
+
+    def _notify_fatal_error(self, error: Exception) -> None:
+        """Record ``error`` once (unless already closed) and notify registered callbacks."""
+        with self._lock:
+            if self._error is not None or self._closed:
+                return
+            self._error = error
+            callbacks = self._unique_callbacks_locked()
+        for callback in callbacks:
+            try:
+                callback.on_error(error)
+            except Exception:
+                logger.exception("Error notifying callback %r of inotify failure", callback)
+
     def run(self) -> None:
         """Read raw event chunks from `inotify` into C-extension SimpleQueue and dispatch on worker thread."""
         dispatch_thread = threading.Thread(
@@ -377,6 +403,7 @@ class InotifyFD(BaseThread):
         )
         self._dispatch_thread = dispatch_thread
         dispatch_started = False
+        reader_error: Exception | None = None
         try:
             dispatch_thread.start()
             dispatch_started = True
@@ -407,12 +434,19 @@ class InotifyFD(BaseThread):
                     finally:
                         for done in flush_requests:
                             done.set()
+        except Exception as exc:
+            reader_error = exc
+            raise
         finally:
             if dispatch_started:
                 # Wake and stop the dispatcher thread.
                 self._raw_queue.put(b"")
                 dispatch_thread.join(timeout=5)
+                if reader_error is not None:
+                    self._notify_fatal_error(reader_error)
             else:
+                if reader_error is not None:
+                    self._notify_fatal_error(reader_error)
                 self._wake_pending_flushes()
                 self.close()
         if self._dispatch_error is not None:
@@ -458,6 +492,8 @@ class InotifyFD(BaseThread):
                         break
         except BaseException as exc:
             self._dispatch_error = exc
+            if isinstance(exc, Exception):
+                self._notify_fatal_error(exc)
             self.stop()
         finally:
             self._wake_pending_flushes()
@@ -493,13 +529,7 @@ class InotifyFD(BaseThread):
     def handle_event(self, event: InotifyEvent) -> None:
         if event.is_queue_overflow:
             with self._lock:
-                overflow_callbacks = tuple(
-                    {
-                        id(callback): callback
-                        for watch in self._watch_for_wd.values()
-                        for callback in watch.callbacks.values()
-                    }.values()
-                )
+                overflow_callbacks = self._unique_callbacks_locked()
             logger.warning("Inotify queue overflowed; filesystem events were lost")
             for callback in overflow_callbacks:
                 callback.on_queue_overflow()
@@ -606,6 +636,8 @@ class InotifyFD(BaseThread):
             Some form of id usd to identify the callback (for example to remove it later on...).
             The id must be unique only within a given watch.
         """
+        if self._error is not None:
+            raise self._error
         watch = self._get_or_create_watch(path, mask)
 
         if id_ in watch.callbacks:

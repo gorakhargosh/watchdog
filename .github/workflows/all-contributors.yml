@@ -2,7 +2,7 @@ name: 👥 Watchdog Contributors Bot (PR Generator)
 
 on:
   issue_comment:
-    types: [created]
+    types: [created, edited]
 
 jobs:
   contributor_pr:
