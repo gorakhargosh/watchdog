@@ -416,8 +416,7 @@ class FSEventsEmitter(EventEmitter):
 
     def on_thread_start(self) -> None:
         if self.suppress_history:
-            watch_path = os.fsdecode(self.watch.path) if isinstance(self.watch.path, bytes) else self.watch.path
-            self._starting_state = DirectorySnapshot(watch_path)
+            self._starting_state = DirectorySnapshot(os.fsdecode(self._absolute_watch_path))
 
     def _encode_path(self, path: bytes | str) -> bytes | str:
         """Encode path only if bytes were passed to this emitter."""
