@@ -525,26 +525,30 @@ class KqueueEmitter(EventEmitter):
                 new_snapshot,
                 is_directory=descriptor.is_directory,
             )
-        elif is_attrib_modified(kev):
-            if descriptor.is_directory:
-                yield DirAttribEvent(src_path)
-            else:
-                yield FileAttribEvent(src_path)
-        elif is_modified(kev):
-            if descriptor.is_directory:
-                if self.watch.is_recursive or self.watch.path == src_path:
-                    # When a directory is modified, it may be due to
-                    # sub-file/directory renames or new file/directory
-                    # creation. We determine all this by comparing
-                    # snapshots later.
-                    yield DirModifiedEvent(src_path)
-            else:
-                yield FileModifiedEvent(src_path)
-        elif is_deleted(kev):
-            if descriptor.is_directory:
-                yield DirDeletedEvent(src_path)
-            else:
-                yield FileDeletedEvent(src_path)
+        else:
+            # Kqueue coalesces multiple vnode flags into a single kevent
+            # (e.g. write + unlink -> KQ_NOTE_WRITE | KQ_NOTE_DELETE), so
+            # each non-rename flag must be handled independently.
+            if is_attrib_modified(kev):
+                if descriptor.is_directory:
+                    yield DirAttribEvent(src_path)
+                else:
+                    yield FileAttribEvent(src_path)
+            if is_modified(kev):
+                if descriptor.is_directory:
+                    if self.watch.is_recursive or self.watch.path == src_path:
+                        # When a directory is modified, it may be due to
+                        # sub-file/directory renames or new file/directory
+                        # creation. We determine all this by comparing
+                        # snapshots later.
+                        yield DirModifiedEvent(src_path)
+                else:
+                    yield FileModifiedEvent(src_path)
+            if is_deleted(kev):
+                if descriptor.is_directory:
+                    yield DirDeletedEvent(src_path)
+                else:
+                    yield FileDeletedEvent(src_path)
 
     def _parent_dir_modified(self, src_path: bytes | str) -> DirModifiedEvent:
         """Helper to generate a DirModifiedEvent on the parent of src_path."""
