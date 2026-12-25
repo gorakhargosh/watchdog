@@ -420,6 +420,10 @@ BUFFER_SIZE = 64000
 # Introduced to keep the old behavior when we bumped BUFFER_SIZE from 2048 to 64000 in v1.0.0.
 PATH_BUFFER_SIZE = 2048
 
+# Renaming the watched directory completes no read, so the reader thread checks on
+# this interval that the directory is still at the path it watches.
+ROOT_CHECK_INTERVAL_MS = 1000
+
 
 # Precompiled little-endian header layouts matching FileNotifyInformation (12 bytes)
 # and FileNotifyExtendedInformation (84 bytes) for offset-based O(N) buffer parsing
@@ -564,9 +568,10 @@ def _is_observed_path_deleted(handle: HANDLE, path: str) -> bool:
         # (ERROR_ACCESS_DENIED) before GetFinalPathNameByHandleW reports missing path
         # (seen intermittently in tests/test_emitter.py::test_delete_self on Windows 3.14t).
         return getattr(e, "winerror", None) in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND)
-    # Any path inequality (including moves to $Recycle.Bin, renames, or atomic
-    # directory replacements) means the handle no longer points at the watched path.
-    return actual_path != path
+    # Any other path (including moves to $Recycle.Bin, renames, or atomic directory
+    # replacements) means the handle no longer points at the watched path. A rename
+    # that only changes the case leaves the watched path valid.
+    return actual_path.lower() != path.lower()
 
 
 def _generate_observed_path_deleted_event(*, extended: bool = False) -> bytes:
@@ -859,16 +864,18 @@ class DirectoryChangeReader:
             # CancelIoEx during stop() can cause ReadDirectoryChangesW to fail
             # with GetLastError() == 0; only suppress it while stopping.
             return
-        observed_path = self._observed_nt_path
-        if observed_path is not None and _is_observed_path_deleted(handle, observed_path):
-            # Handle the case when the root path is deleted
-            with self._lock:
-                # Additional calls to ReadDirectoryChangesW() will fail so stop.
-                self._should_stop = True
-            # Create synthetic event for deletion
-            self._buf_queue.put((_generate_observed_path_deleted_event(extended=self._extended), self._extended))
-        else:
+        if not self._stop_if_observed_path_deleted(handle):
             raise error
+
+    def _stop_if_observed_path_deleted(self, handle: HANDLE) -> bool:
+        """Queue a deleted-self event and stop if the watched directory is deleted or moved."""
+        observed_path = self._observed_nt_path
+        if observed_path is None or not _is_observed_path_deleted(handle, observed_path):
+            return False
+        with self._lock:
+            self._should_stop = True
+        self._buf_queue.put((_generate_observed_path_deleted_event(extended=self._extended), self._extended))
+        return True
 
     def _run_inner(self, handle: HANDLE, event_buffer: ctypes.Array[ctypes.c_char], nbytes: DWORD) -> None:
         # Synchronous single-read helper retained for direct unit tests.
@@ -939,6 +946,7 @@ class DirectoryChangeReader:
         overlapped = OVERLAPPED()
         wait_any = BOOL(0)
         read_pending = False
+        next_root_check = time.monotonic() + ROOT_CHECK_INTERVAL_MS / 1000
 
         try:
             handle = _get_directory_handle(self._path)
@@ -970,7 +978,12 @@ class DirectoryChangeReader:
                     read_pending = self._issue_read(handle, event_buffer, overlapped, read_event)
                     if not read_pending:
                         break
-                wait_result = WaitForMultipleObjects(3, wait_handles, wait_any, INFINITE)
+                # Not after every read: that slows the loop and loses more changes.
+                if time.monotonic() >= next_root_check:
+                    next_root_check = time.monotonic() + ROOT_CHECK_INTERVAL_MS / 1000
+                    if self._stop_if_observed_path_deleted(handle):
+                        break
+                wait_result = WaitForMultipleObjects(3, wait_handles, wait_any, ROOT_CHECK_INTERVAL_MS)
                 if wait_result == WAIT_OBJECT_0:
                     # Completed OS read (highest priority when multiple events are signalled).
                     self._complete_read(handle, event_buffer, overlapped, wait=True)
@@ -995,7 +1008,7 @@ class DirectoryChangeReader:
                         read_pending = self._issue_read(handle, event_buffer, overlapped, read_event)
                     for done in flushes:
                         self._buf_queue.put(done)
-                else:
+                elif wait_result != WAIT_TIMEOUT:
                     # Stop signalled (or unexpected wait status).
                     break
         finally:
@@ -1020,7 +1033,8 @@ class DirectoryChangeReader:
                     _close_directory_handle(h)
             for done in remaining:
                 done.set()
-            wake_queued_flushes(self._buf_queue)
+            # Do not drain _buf_queue here: the emitter may not have read the last
+            # events yet, and it sets the flush markers queued between them.
             # Wake any emitter blocked in _buf_queue.get(timeout=...) so stop()/join()
             # returns immediately instead of waiting for the full emitter timeout.
             self._buf_queue.put(None)
