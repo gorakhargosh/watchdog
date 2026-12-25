@@ -79,8 +79,10 @@ class DirectorySnapshotDiff:
         *,
         ignore_device: bool = False,
     ) -> None:
-        created = snapshot.paths - ref.paths
-        deleted = ref.paths - snapshot.paths
+        ref_paths = ref.paths
+        snapshot_paths = snapshot.paths
+        created = snapshot_paths - ref_paths
+        deleted = ref_paths - snapshot_paths
 
         if ignore_device:
 
@@ -108,12 +110,28 @@ class DirectorySnapshotDiff:
 
             return True
 
+        modified: set[bytes | str] = set()
+        attrib: set[bytes | str] = set()
+
+        def check_modified(old_path: bytes | str, new_path: bytes | str) -> None:
+            if ref.mtime(old_path) != snapshot.mtime(new_path) or ref.size(old_path) != snapshot.size(new_path):
+                modified.add(old_path)
+            if self.is_attrib_modified(ref.stat_info(old_path), snapshot.stat_info(new_path)):
+                attrib.add(old_path)
+
         # Paths present in both snapshots may refer to different entries even
         # when the inode has been reused. Treat those as replacements, too.
-        for path in ref.paths & snapshot.paths:
+        for path in ref_paths:
+            if path not in snapshot_paths:
+                continue
             if get_inode(ref, path) != get_inode(snapshot, path) or not is_same_entry(path, path):
                 created.add(path)
                 deleted.add(path)
+            else:
+                check_modified(path, path)
+
+        # Release the path sets before grouping moves by inode.
+        del ref_paths, snapshot_paths
 
         # find moved paths
         # Several paths can share an inode (hard links), so pair the deleted and
@@ -159,22 +177,8 @@ class DirectorySnapshotDiff:
             deleted.discard(old_path)
             created.discard(new_path)
 
-        # find modified paths
-        # first check paths that have not moved
-        modified: set[bytes | str] = set()
-        attrib: set[bytes | str] = set()
-        for path in ref.paths & snapshot.paths:
-            if get_inode(ref, path) == get_inode(snapshot, path) and is_same_entry(path, path):
-                if ref.mtime(path) != snapshot.mtime(path) or ref.size(path) != snapshot.size(path):
-                    modified.add(path)
-                if self.is_attrib_modified(ref.stat_info(path), snapshot.stat_info(path)):
-                    attrib.add(path)
-
         for old_path, new_path in moved:
-            if ref.mtime(old_path) != snapshot.mtime(new_path) or ref.size(old_path) != snapshot.size(new_path):
-                modified.add(old_path)
-            if self.is_attrib_modified(ref.stat_info(old_path), snapshot.stat_info(new_path)):
-                attrib.add(old_path)
+            check_modified(old_path, new_path)
 
         self._dirs_created = [path for path in created if snapshot.isdir(path)]
         self._dirs_deleted = [path for path in deleted if ref.isdir(path)]

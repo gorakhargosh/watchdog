@@ -381,6 +381,19 @@ def _fake_snapshot(root: str, entries: dict[str, tuple]) -> DirectorySnapshot:
     return snapshot
 
 
+def test_modified_file_rotated_over_an_existing_file(p: Any) -> None:
+    ref = _fake_snapshot(p(""), {"log": (42, 10, 1, False), "log.1": (43, 11, 1, False)})
+    # Append to log, rotate it to log.1, then start a new log. Both names still exist.
+    snapshot = _fake_snapshot(p(""), {"log": (44, 0, 2, False), "log.1": (42, 12, 2, False)})
+
+    diff = DirectorySnapshotDiff(ref, snapshot)
+
+    assert diff.files_moved == [(p("log"), p("log.1"))]
+    assert diff.files_created == [p("log")]
+    assert diff.files_deleted == [p("log.1")]
+    assert diff.files_modified == [p("log")]
+
+
 @pytest.mark.parametrize(
     ("spec_old", "spec_new", "is_dir_old", "is_dir_new"),
     [
