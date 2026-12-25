@@ -781,6 +781,8 @@ class DirectoryChangeReader:
         # SimpleQueue avoids unnecessary task tracking and condition-variable overhead
         # for this unbounded producer-consumer queue.
         self._buf_queue: queue.SimpleQueue[tuple[bytes, bool] | threading.Event | None] = queue.SimpleQueue()
+        # The error that ended the reader thread, raised by get_events() once it reaches the None sentinel.
+        self._error: Exception | None = None
         self._pending_flushes: list[threading.Event] = []
         self._lock = threading.Lock()
         self._extended = ReadDirectoryChangesExW is not None
@@ -998,6 +1000,13 @@ class DirectoryChangeReader:
                 else:
                     # Stop signalled (or unexpected wait status).
                     break
+        except Exception as e:
+            # Recorded for get_events(): the emitter would otherwise keep waiting for buffers that
+            # cannot arrive anymore. Errors raised while stop() tears the reader down are expected.
+            with self._lock:
+                if not self._should_stop:
+                    self._error = e
+            raise
         finally:
             # Cancel any in-flight overlapped read and wait for the kernel to release
             # event_buffer/overlapped before closing handles or letting Python free them.
@@ -1020,23 +1029,33 @@ class DirectoryChangeReader:
                     _close_directory_handle(h)
             for done in remaining:
                 done.set()
-            wake_queued_flushes(self._buf_queue)
+            # After an error, leave the queue alone: get_events() still has to return the buffers
+            # read before it, and that also releases the flush markers among them.
+            if self._error is None:
+                wake_queued_flushes(self._buf_queue)
             # Wake any emitter blocked in _buf_queue.get(timeout=...) so stop()/join()
             # returns immediately instead of waiting for the full emitter timeout.
             self._buf_queue.put(None)
+
+    def _run_thread(self) -> None:
+        # get_events() reports the error recorded by _run(), so do not also print it here.
+        with contextlib.suppress(Exception):
+            self._run()
 
     def start(self) -> None:
         with self._lock:
             assert self._reader_thread is None
             if self._should_stop:
                 return  # stop already called, do not start
-            self._reader_thread = threading.Thread(target=self._run, daemon=True)
+            self._reader_thread = threading.Thread(target=self._run_thread, daemon=True)
         self._reader_thread.start()
         # Wait for empty bytes object, indicating reader thread has started.
         # This reduces the time window between this method returning and the
         # actual ReadDirectoryChangesW() call, which reduces the time that
         # events could be missed.
-        _ = self._buf_queue.get(timeout=2)
+        if self._buf_queue.get(timeout=2) is None:
+            # The reader thread failed before starting: keep the sentinel for get_events().
+            self._buf_queue.put(None)
 
     def stop(self) -> None:
         with self._lock:
@@ -1117,6 +1136,10 @@ class DirectoryChangeReader:
                 break
             if item is None:
                 # Reader thread exited (stop() or fatal error): return immediately.
+                if self._error is not None:
+                    if not events and not flushes:
+                        raise self._error
+                    self._buf_queue.put(None)  # raise on the next call
                 break
             if isinstance(item, threading.Event):
                 flushes.append(item)
@@ -1128,6 +1151,8 @@ class DirectoryChangeReader:
                     except queue.Empty:
                         break
                     if extra is None:
+                        if self._error is not None:
+                            self._buf_queue.put(None)  # raise on the next call
                         break
                     if isinstance(extra, threading.Event):
                         flushes.append(extra)
