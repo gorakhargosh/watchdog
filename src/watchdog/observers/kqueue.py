@@ -80,6 +80,7 @@ from watchdog.events import (
     FileDeletedEvent,
     FileModifiedEvent,
     FileMovedEvent,
+    _select_event_type,
     generate_sub_moved_events,
 )
 from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIMEOUT, BaseObserver, EventEmitter
@@ -530,25 +531,20 @@ class KqueueEmitter(EventEmitter):
             # (e.g. write + unlink -> KQ_NOTE_WRITE | KQ_NOTE_DELETE), so
             # each non-rename flag must be handled independently.
             if is_attrib_modified(kev):
-                if descriptor.is_directory:
-                    yield DirAttribEvent(src_path)
-                else:
-                    yield FileAttribEvent(src_path)
-            if is_modified(kev):
-                if descriptor.is_directory:
-                    if self.watch.is_recursive or self.watch.path == src_path:
-                        # When a directory is modified, it may be due to
-                        # sub-file/directory renames or new file/directory
-                        # creation. We determine all this by comparing
-                        # snapshots later.
-                        yield DirModifiedEvent(src_path)
-                else:
-                    yield FileModifiedEvent(src_path)
+                cls = _select_event_type(DirAttribEvent, FileAttribEvent, is_directory=descriptor.is_directory)
+                yield cls(src_path)
+            if is_modified(kev) and (
+                not descriptor.is_directory or self.watch.is_recursive or self.watch.path == src_path
+            ):
+                # When a directory is modified, it may be due to
+                # sub-file/directory renames or new file/directory
+                # creation. We determine all this by comparing
+                # snapshots later.
+                cls = _select_event_type(DirModifiedEvent, FileModifiedEvent, is_directory=descriptor.is_directory)
+                yield cls(src_path)
             if is_deleted(kev):
-                if descriptor.is_directory:
-                    yield DirDeletedEvent(src_path)
-                else:
-                    yield FileDeletedEvent(src_path)
+                cls = _select_event_type(DirDeletedEvent, FileDeletedEvent, is_directory=descriptor.is_directory)
+                yield cls(src_path)
 
     def _parent_dir_modified(self, src_path: bytes | str) -> DirModifiedEvent:
         """Helper to generate a DirModifiedEvent on the parent of src_path."""
