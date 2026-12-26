@@ -33,6 +33,7 @@ from watchdog.events import (
     FileMovedEvent,
     FileSystemEvent,
     FileSystemEventHandler,
+    FileSystemMovedEvent,
 )
 from watchdog.observers.api import ObservedWatch
 from watchdog.observers.inotify import InotifyEmitter, InotifyObserver, InotifyWatchGroup
@@ -959,6 +960,36 @@ def test_observer_emits_attrib_events_with_attrib_filter(tmp_path) -> None:
         if observer.is_alive():
             observer.join(timeout=5)
         assert not observer.is_alive()
+
+
+@pytest.mark.parametrize("event_filter", [[FileSystemEvent], [FileSystemMovedEvent]])
+def test_observer_base_class_event_filter(tmp_path: Path, event_filter: list[type[FileSystemEvent]]) -> None:
+    def observe(name: str, filt: list[type[FileSystemEvent]] | None) -> tuple[set[type[FileSystemEvent]], int]:
+        (root := tmp_path / name).mkdir()
+        events: list[FileSystemEvent] = []
+        handler = FileSystemEventHandler()
+        handler.on_any_event = events.append
+        observer = InotifyObserver()
+        observer.schedule(handler, root, recursive=False, event_filter=filt)
+        observer.start()
+        try:
+            (f := root / "a.txt").write_text("x")
+            f.read_text()
+            os.chmod(f, 0o600)
+            f.rename(root / "b.txt")
+            (root / "b.txt").unlink()
+            (root / "d1").mkdir()
+            (root / "d1").rename(root / "d2")
+            emitter = next(iter(observer.emitters))
+            emitter.flush()
+        finally:
+            observer.stop(drain=True)
+            observer.join(timeout=5)
+        return {type(e) for e in events}, emitter.get_event_mask_from_filter()
+
+    got, mask = observe("filtered", event_filter)
+    assert got == {cls for cls in observe("unfiltered", None)[0] if issubclass(cls, tuple(event_filter))}
+    assert bool(mask & InotifyConstants.IN_MODIFY) is (event_filter == [FileSystemEvent])
 
 
 def test_observer_emits_dir_modified_on_delete_with_dir_modified_filter(tmp_path) -> None:
