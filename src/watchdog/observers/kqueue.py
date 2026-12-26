@@ -200,9 +200,12 @@ class KeventDescriptorSet:
             path = absolute_path(path)
             return self._has_path(path)
 
-    def add(self, path: bytes | str, *, is_directory: bool) -> None:
+    def add(self, path: bytes | str, *, is_directory: bool, replace: bool = False) -> KeventDescriptor:
         """Adds a :class:`KeventDescriptor` to the collection for the given
-        path.
+        path and returns the active descriptor. When ``replace`` is ``True``,
+        any existing descriptor for ``path`` (such as an inode overwritten by
+        ``os.replace``) is closed and replaced with a descriptor for the
+        current path.
 
         :param path:
             The path for which a :class:`KeventDescriptor` object will be
@@ -211,11 +214,21 @@ class KeventDescriptorSet:
             ``True`` if the path refers to a directory; ``False`` otherwise.
         :type is_directory:
             ``bool``
+        :param replace:
+            Whether to replace an existing descriptor already mapped to ``path``.
+        :type replace:
+            ``bool``
         """
         with self._lock:
             path = absolute_path(path)
-            if not self._has_path(path):
-                self._add_descriptor(KeventDescriptor(path, is_directory=is_directory))
+            if self._has_path(path):
+                existing = self._get(path)
+                if not replace:
+                    return existing
+                self._remove_descriptor(existing)
+            descriptor = KeventDescriptor(path, is_directory=is_directory)
+            self._add_descriptor(descriptor)
+            return descriptor
 
     def remove(self, path: bytes | str) -> None:
         """Removes the :class:`KeventDescriptor` object for the given path
@@ -431,7 +444,7 @@ class KqueueEmitter(EventEmitter):
         # would be lost.
         self._kq.control(self._descriptors.kevents, 0, 0)
 
-    def _register_kevent(self, path: bytes | str, *, is_directory: bool) -> None:
+    def _register_kevent(self, path: bytes | str, *, is_directory: bool, replace: bool = False) -> None:
         """Registers a kevent descriptor for the given path.
 
         :param path:
@@ -440,9 +453,18 @@ class KqueueEmitter(EventEmitter):
             ``True`` if the path refers to a directory; ``False`` otherwise.
         :type is_directory:
             ``bool``
+        :param replace:
+            Whether to close and replace an existing descriptor for ``path``.
+        :type replace:
+            ``bool``
         """
         try:
-            self._descriptors.add(path, is_directory=is_directory)
+            with self._lock:
+                descriptor = self._descriptors.add(path, is_directory=is_directory, replace=replace)
+                # Install the new descriptor in the kernel right away so an immediate
+                # chmod, rename or delete before the next poll still produces a kevent.
+                if replace and not self._kq.closed:
+                    self._kq.control([descriptor.kevent], 0, 0)
         except OSError as e:
             if e.errno == errno.ENOENT:
                 # Probably dealing with a temporary file that was created
@@ -494,10 +516,10 @@ class KqueueEmitter(EventEmitter):
         # for all those events anyway.
         EventEmitter.queue_event(self, event)
         if event.event_type == EVENT_TYPE_CREATED:
-            self._register_kevent(event.src_path, is_directory=event.is_directory)
+            self._register_kevent(event.src_path, is_directory=event.is_directory, replace=True)
         elif event.event_type == EVENT_TYPE_MOVED:
             self._unregister_kevent(event.src_path)
-            self._register_kevent(event.dest_path, is_directory=event.is_directory)
+            self._register_kevent(event.dest_path, is_directory=event.is_directory, replace=True)
         elif event.event_type == EVENT_TYPE_DELETED:
             self._unregister_kevent(event.src_path)
 
@@ -651,6 +673,10 @@ class KqueueEmitter(EventEmitter):
 
                 queue_once = self._batch_queuer()
 
+                # Snapshot descriptor identity per fd before any diff or event
+                # handling can replace a descriptor and reuse its OS fd number.
+                batch_descriptors = {kev.ident: self._descriptors.get_for_fd(kev.ident) for kev in event_list}
+
                 # Process events
                 for directory_created in diff_events.dirs_created:
                     queue_once(DirCreatedEvent(directory_created))
@@ -659,7 +685,43 @@ class KqueueEmitter(EventEmitter):
                 for file_modified in diff_events.files_modified:
                     queue_once(FileModifiedEvent(file_modified))
 
+                # Collect rename events while every batch descriptor is still live
+                # so chained renames (b->c, a->b) and swaps (a<->b) do not close a
+                # source descriptor before its own rename kevent is read.
+                rename_events: list[FileSystemEvent] = []
+                other_kevs: list[select.kevent] = []
                 for kev in event_list:
+                    if is_renamed(kev):
+                        descriptor = batch_descriptors[kev.ident]
+                        rename_events.extend(
+                            self._gen_renamed_events(
+                                descriptor.path,
+                                ref_snapshot,
+                                new_snapshot,
+                                is_directory=descriptor.is_directory,
+                            )
+                        )
+                    else:
+                        other_kevs.append(kev)
+                for event in rename_events:
+                    if event.event_type in (EVENT_TYPE_MOVED, EVENT_TYPE_DELETED):
+                        self._unregister_kevent(event.src_path)
+                for event in rename_events:
+                    if event.event_type == EVENT_TYPE_MOVED:
+                        self._register_kevent(event.dest_path, is_directory=event.is_directory, replace=True)
+                        EventEmitter.queue_event(self, event)
+                    elif event.event_type == EVENT_TYPE_DELETED:
+                        EventEmitter.queue_event(self, event)
+                    else:
+                        queue_once(event)
+
+                for kev in other_kevs:
+                    try:
+                        current = self._descriptors.get_for_fd(kev.ident)
+                    except KeyError:
+                        continue
+                    if current is not batch_descriptors[kev.ident]:
+                        continue
                     for event in self._gen_kqueue_events(kev, ref_snapshot, new_snapshot):
                         queue_once(event)
 
