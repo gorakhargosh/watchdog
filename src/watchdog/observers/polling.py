@@ -95,9 +95,11 @@ class PollingEmitter(EventEmitter):
         stopped while waiting.
 
         If the watched directory no longer exists or is not a directory, a
-        :class:`~watchdog.events.DirDeletedEvent` is queued and the emitter
-        stops. Other :class:`OSError` exceptions are logged and retried on the
-        next poll.
+        :class:`~watchdog.events.DirDeletedEvent` is queued (or a
+        :class:`~watchdog.events.FileDeletedEvent` for a single-file watch if
+        the file was present in the previous snapshot) and the emitter stops.
+        Other :class:`OSError` exceptions are logged and retried on the next
+        poll.
 
         :param timeout:
             Seconds to wait between successive snapshots. Polling emitters use
@@ -115,12 +117,11 @@ class PollingEmitter(EventEmitter):
 
             # Get event diff between fresh snapshot and previous snapshot.
             # Update snapshot.
+            new_snapshot: DirectorySnapshot | None = None
             try:
                 new_snapshot = self._take_snapshot()
             except (FileNotFoundError, NotADirectoryError):
-                self.queue_event(DirDeletedEvent(self.watch.path))
-                self.stop()
-                return
+                pass
             except OSError as exc:
                 # Other errors (EIO, ESTALE, EHOSTDOWN, ...) are often temporary,
                 # e.g. a network share that is briefly unreachable. Keep the last
@@ -129,6 +130,17 @@ class PollingEmitter(EventEmitter):
                 if not self._snapshot_failing:
                     self._snapshot_failing = True
                     logger.warning("Cannot take a snapshot of %r, will retry: %s", self.watch.path, exc)
+                return
+
+            # DirectorySnapshot._walk swallows ENOTDIR on the root, so check
+            # directly to detect a watched dir (or file parent) replaced by a file.
+            if new_snapshot is None or not new_snapshot.isdir(self.watch.path):
+                if self.watch.is_file:
+                    if self.watch.resolved_path in self._snapshot.paths:
+                        self.queue_event(FileDeletedEvent(self.watch.resolved_path))
+                else:
+                    self.queue_event(DirDeletedEvent(self.watch.path))
+                self.stop()
                 return
 
             if self._snapshot_failing:
@@ -169,9 +181,11 @@ class PollingObserver(BaseObserver):
 
     If a poll fails because the watched directory no longer exists
     (``FileNotFoundError`` or ``NotADirectoryError``), a
-    :class:`~watchdog.events.DirDeletedEvent` is emitted and watching stops.
-    Any other ``OSError``, for instance while a network share is briefly
-    unreachable, is logged once and the next poll tries again. Changes made
+    :class:`~watchdog.events.DirDeletedEvent` is emitted (or a
+    :class:`~watchdog.events.FileDeletedEvent` for a single-file watch if it
+    was present in the previous snapshot) and watching stops. Any other
+    ``OSError``, for instance while a network share is briefly unreachable, is
+    logged once and the next poll tries again. Changes made
     in the meantime are reported once the directory can be read again. An
     outage that the OS reports as ``ENOENT`` still looks like a deletion.
     """
