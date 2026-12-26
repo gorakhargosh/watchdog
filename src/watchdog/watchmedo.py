@@ -437,6 +437,11 @@ def tricks_generate_yaml(args: Namespace) -> None:
             type=float,
             help="Use this as the polling interval/blocking timeout.",
         ),
+        argument(
+            "--json",
+            action="store_true",
+            help="Output file system events as JSON Lines.",
+        ),
         argument("--debug-force-polling", action="store_true", help="[debug] Forces polling."),
         argument(
             "--debug-force-kqueue",
@@ -462,10 +467,11 @@ def tricks_generate_yaml(args: Namespace) -> None:
 )
 def log(args: Namespace) -> None:
     """Command to log file system events to the console."""
-    from watchdog.tricks import LoggerTrick
+    from watchdog.tricks import JSONLoggerTrick, LoggerTrick
 
     patterns, ignore_patterns = parse_patterns(args.patterns, args.ignore_patterns)
-    handler = LoggerTrick(
+    handler_cls = JSONLoggerTrick if args.json else LoggerTrick
+    handler = handler_cls(
         patterns=patterns,
         ignore_patterns=ignore_patterns,
         ignore_directories=args.ignore_directories,
