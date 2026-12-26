@@ -419,3 +419,112 @@ def test_coalesced_attrib_write_and_delete_flags(tmp_path, make_emitter):
         FileModifiedEvent(str(path)),
         FileDeletedEvent(str(path)),
     ]
+
+
+def test_os_replace_keeps_watching_destination_inode(tmp_path, make_emitter):
+    """Replacing a watched file must watch the replacement inode without emitting a delete."""
+    dst = tmp_path / "dst.txt"
+    src = tmp_path / "src.txt"
+    moved = tmp_path / "moved.txt"
+    dst.write_text("old")
+    src.write_text("new")
+    emitter, _ = make_emitter()
+
+    os.replace(src, dst)
+    replace_events = collect_events(emitter, FileMovedEvent(str(src), str(dst)))
+    assert FileDeletedEvent(str(dst)) not in replace_events
+
+    os.chmod(dst, 0o600)
+    collect_events(emitter, FileAttribEvent(str(dst)))
+
+    os.replace(dst, moved)
+    collect_events(emitter, FileMovedEvent(str(dst), str(moved)))
+
+
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_os_replace_handles_kevent_order_and_fd_reuse(tmp_path, make_emitter, delete_first):
+    """Both [rename, delete] (with dst.fd < src.fd) and [delete, rename] keep watching dst."""
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    first.write_text("one")
+    second.write_text("two")
+    emitter, event_queue = make_emitter()
+    first_fd = emitter._descriptors.get(str(first)).fd  # noqa: SLF001
+    second_fd = emitter._descriptors.get(str(second)).fd  # noqa: SLF001
+    # Pick the lower fd as dst so POSIX open() can reuse it after closing old dst.
+    dst, dst_fd, src, src_fd = (
+        (first, first_fd, second, second_fd) if first_fd < second_fd else (second, second_fd, first, first_fd)
+    )
+    assert dst_fd < src_fd
+    kev_dst = select.kevent(dst_fd, filter=select.KQ_FILTER_VNODE, fflags=select.KQ_NOTE_DELETE)
+    kev_src = select.kevent(src_fd, filter=select.KQ_FILTER_VNODE, fflags=select.KQ_NOTE_RENAME)
+
+    # _read_events() output is reversed inside queue_events(), so feed the opposite order here.
+    ordered = [kev_src, kev_dst] if delete_first else [kev_dst, kev_src]
+    os.replace(src, dst)
+    with patch.object(emitter, "_read_events", return_value=ordered):
+        emitter.queue_events(0)
+
+    events = []
+    while not event_queue.empty():
+        events.append(event_queue.get_nowait()[0])
+    assert FileMovedEvent(str(src), str(dst)) in events
+    assert FileDeletedEvent(str(dst)) not in events
+    assert str(dst) in emitter._descriptors  # noqa: SLF001
+
+    os.chmod(dst, 0o600)
+    collect_events(emitter, FileAttribEvent(str(dst)))
+
+
+def test_same_poll_temp_file_os_replace_keeps_watching_destination(tmp_path, make_emitter):
+    """A new temp file created and os.replace'd onto dst in one poll keeps watching dst."""
+    dst = tmp_path / "dst.txt"
+    dst.write_text("old")
+    emitter, event_queue = make_emitter()
+    old_fd = emitter._descriptors.get(str(dst)).fd  # noqa: SLF001
+
+    tmp = tmp_path / "dst.tmp"
+    tmp.write_text("new")
+    os.replace(tmp, dst)
+    kev_dst = select.kevent(old_fd, filter=select.KQ_FILTER_VNODE, fflags=select.KQ_NOTE_DELETE)
+    with patch.object(emitter, "_read_events", return_value=[kev_dst]):
+        emitter.queue_events(0)
+
+    events = []
+    while not event_queue.empty():
+        events.append(event_queue.get_nowait()[0])
+    assert FileDeletedEvent(str(dst)) not in events
+
+    os.chmod(dst, 0o600)
+    collect_events(emitter, FileAttribEvent(str(dst)))
+
+
+def test_same_poll_rename_chain_keeps_all_moves_and_watches(tmp_path, make_emitter):
+    """mv b c && mv a b in one poll emits both moves and watches both b and c."""
+    a = tmp_path / "a.txt"
+    b = tmp_path / "b.txt"
+    c = tmp_path / "c.txt"
+    a.write_text("alpha")
+    b.write_text("beta")
+    emitter, event_queue = make_emitter()
+    a_fd = emitter._descriptors.get(str(a)).fd  # noqa: SLF001
+    b_fd = emitter._descriptors.get(str(b)).fd  # noqa: SLF001
+    os.replace(b, c)
+    os.replace(a, b)
+    kev_a = select.kevent(a_fd, filter=select.KQ_FILTER_VNODE, fflags=select.KQ_NOTE_RENAME)
+    kev_b = select.kevent(b_fd, filter=select.KQ_FILTER_VNODE, fflags=select.KQ_NOTE_RENAME)
+    # Reversed inside queue_events() so kev_a is processed before kev_b.
+    with patch.object(emitter, "_read_events", return_value=[kev_b, kev_a]):
+        emitter.queue_events(0)
+
+    events = []
+    while not event_queue.empty():
+        events.append(event_queue.get_nowait()[0])
+    assert FileMovedEvent(str(a), str(b)) in events
+    assert FileMovedEvent(str(b), str(c)) in events
+    assert str(b) in emitter._descriptors  # noqa: SLF001
+    assert str(c) in emitter._descriptors  # noqa: SLF001
+
+    os.chmod(b, 0o600)
+    os.chmod(c, 0o600)
+    collect_events(emitter, FileAttribEvent(str(b)), FileAttribEvent(str(c)))
