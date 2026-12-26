@@ -1103,12 +1103,15 @@ class DirectoryChangeReader:
     def _get_events_with_flushes(self, timeout: Seconds) -> tuple[list[WinAPINativeEvent], list[threading.Event]]:
         events: list[WinAPINativeEvent] = []
         flushes: list[threading.Event] = []
-        # Collect for ``timeout`` from the first buffer: waiting a full ``timeout``
-        # after each buffer never returns while the watched tree keeps changing.
-        # Starting the clock at the first buffer, not at the call, keeps buffers
-        # that arrive together (such as the two halves of a case-only rename) in
-        # the same batch.
+        # Return once no more buffers are queued: ``timeout`` bounds the wait for the
+        # first one and must not delay every event. Only a batch ending in a deletion
+        # waits for more, because a case-only rename reports a deletion ahead of its
+        # rename records, usually in a buffer of its own, and the two have to be seen
+        # together to be coalesced. ``caught_up`` is queued once the reader has read
+        # everything Windows has reported so far, so it ends that wait without relying
+        # on a delay that a busy process could exceed. ``deadline`` bounds it anyway.
         deadline: float | None = None
+        caught_up: threading.Event | None = None
         while True:
             wait = timeout if deadline is None else max(deadline - time.monotonic(), 0)
             try:
@@ -1117,6 +1120,8 @@ class DirectoryChangeReader:
                 break
             if item is None:
                 # Reader thread exited (stop() or fatal error): return immediately.
+                break
+            if item is caught_up:
                 break
             if isinstance(item, threading.Event):
                 flushes.append(item)
@@ -1139,6 +1144,13 @@ class DirectoryChangeReader:
                 deadline = time.monotonic() + timeout
             buf, is_extended = item
             self._append_parsed_events(events, buf, is_extended=is_extended)
+            if not events or not self._buf_queue.empty():
+                continue
+            if not events[-1].is_removed:
+                break
+            if caught_up is None:
+                caught_up = threading.Event()
+                self.enqueue_flush(caught_up)
         return _drop_case_only_rename_deletions(events), flushes
 
     def get_events(self, timeout: Seconds) -> list[WinAPINativeEvent]:
