@@ -675,9 +675,7 @@ class KqueueEmitter(EventEmitter):
 
                 # Snapshot descriptor identity per fd before any diff or event
                 # handling can replace a descriptor and reuse its OS fd number.
-                batch_descriptors = {
-                    kev.ident: self._descriptors.get_for_fd(kev.ident) for kev in event_list
-                }
+                batch_descriptors = {kev.ident: self._descriptors.get_for_fd(kev.ident) for kev in event_list}
 
                 # Process events
                 for directory_created in diff_events.dirs_created:
