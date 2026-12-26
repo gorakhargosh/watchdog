@@ -213,8 +213,7 @@ class KeventDescriptorSet:
             ``bool``
         """
         with self._lock:
-            path = absolute_path(path)
-            if not self._has_path(path):
+            if not self._has_path(absolute_path(path)):
                 self._add_descriptor(KeventDescriptor(path, is_directory=is_directory))
 
     def remove(self, path: bytes | str) -> None:
@@ -259,7 +258,7 @@ class KeventDescriptorSet:
         """
         self._descriptors.add(descriptor)
         self._kevents.append(descriptor.kevent)
-        self._descriptor_for_path[descriptor.path] = descriptor
+        self._descriptor_for_path[absolute_path(descriptor.path)] = descriptor
         self._descriptor_for_fd[descriptor.fd] = descriptor
 
     def _remove_descriptor(self, descriptor: KeventDescriptor) -> None:
@@ -270,7 +269,7 @@ class KeventDescriptorSet:
         """
         self._descriptors.remove(descriptor)
         del self._descriptor_for_fd[descriptor.fd]
-        del self._descriptor_for_path[descriptor.path]
+        del self._descriptor_for_path[absolute_path(descriptor.path)]
         self._kevents.remove(descriptor.kevent)
         descriptor.close()
 
@@ -292,7 +291,7 @@ class KeventDescriptor:
     """
 
     def __init__(self, path: bytes | str, *, is_directory: bool) -> None:
-        self._path = absolute_path(path)
+        self._path = path
         self._is_directory = is_directory
         self._fd = os.open(path, WATCHDOG_OS_OPEN_FLAGS)
         self._kev = select.kevent(
@@ -479,7 +478,9 @@ class KqueueEmitter(EventEmitter):
         :param path:
             Path for which the kevent descriptor will be closed.
         """
-        self._descriptors.remove(path)
+        # A relative path cannot be resolved if the current directory was removed.
+        with contextlib.suppress(FileNotFoundError):
+            self._descriptors.remove(path)
 
     def queue_event(self, event: FileSystemEvent) -> None:
         """Handles queueing a single event object.
@@ -548,7 +549,11 @@ class KqueueEmitter(EventEmitter):
 
     def _parent_dir_modified(self, src_path: bytes | str) -> DirModifiedEvent:
         """Helper to generate a DirModifiedEvent on the parent of src_path."""
-        return DirModifiedEvent(os.path.dirname(src_path))
+        parent = os.path.dirname(src_path)
+        # Spell the watched directory like its own kevent does, e.g. "path/".
+        if os.path.normpath(parent) == os.path.normpath(self.watch.path):
+            parent = self.watch.path
+        return DirModifiedEvent(parent)
 
     def _gen_renamed_events(
         self,
@@ -581,7 +586,6 @@ class KqueueEmitter(EventEmitter):
 
         dest_path = new_snapshot.path(f_inode)
         if dest_path is not None:
-            dest_path = absolute_path(dest_path)
             if is_directory:
                 yield DirMovedEvent(src_path, dest_path)
             else:
@@ -694,14 +698,13 @@ class KqueueEmitter(EventEmitter):
         :param event_list:
             The kevents read in the current batch.
         """
-        watched_path = absolute_path(self.watch.path)
         ref_snapshot = self._snapshot
         empty_snapshot = EmptyDirectorySnapshot()
         self._snapshot = empty_snapshot
         queue_once = self._batch_queuer()
         for kev in event_list:
             descriptor = self._descriptors.get_for_fd(kev.ident)
-            if descriptor.path == watched_path and (is_renamed(kev) or is_deleted(kev)):
+            if descriptor.path == self.watch.path and (is_renamed(kev) or is_deleted(kev)):
                 # Reported once below, as a deletion of the watched directory.
                 continue
             for event in self._gen_kqueue_events(kev, ref_snapshot, empty_snapshot):
