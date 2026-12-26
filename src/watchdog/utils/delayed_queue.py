@@ -32,55 +32,49 @@ class DelayedQueue(Generic[T]):
 
     def put(self, element: T, *, delay: bool = False) -> None:
         """Add element to queue."""
-        self._lock.acquire()
-        self._queue.append((element, time.monotonic() if delay else 0.0, delay))
-        self._not_empty.notify()
-        self._lock.release()
+        with self._not_empty:
+            self._queue.append((element, time.monotonic() if delay else 0.0, delay))
+            self._not_empty.notify_all()
 
     def close(self) -> None:
         """Close queue, indicating no more items will be added."""
-        self._closed = True
-        # Interrupt the blocking _not_empty.wait() call in get
-        self._not_empty.acquire()
-        self._not_empty.notify()
-        self._not_empty.release()
+        with self._not_empty:
+            self._closed = True
+            # Interrupt a blocking get(), whether it is waiting for an
+            # element or for the head element's delay to expire.
+            self._not_empty.notify_all()
 
     def clear(self) -> None:
         """Discard all queued elements."""
-        with self._lock:
+        with self._not_empty:
             self._queue.clear()
+            self._not_empty.notify_all()
 
     def get(self) -> T | None:
-        """Remove and return an element from the queue, or this queue has been
-        closed raise the Closed exception.
+        """Remove and return an element from the queue, or None if the
+        queue has been closed.
         """
-        while True:
-            # wait for element to be added to queue
-            self._not_empty.acquire()
-            while len(self._queue) == 0 and not self._closed:
-                self._not_empty.wait()
+        with self._not_empty:
+            while True:
+                while len(self._queue) == 0 and not self._closed:
+                    self._not_empty.wait()
 
-            if self._closed:
-                self._not_empty.release()
-                return None
-            head, insert_time, delay = self._queue[0]
-            if not delay:
-                self._queue.popleft()
-                self._not_empty.release()
-                return head
-            self._not_empty.release()
+                if self._closed:
+                    return None
 
-            # wait for delay if required
-            time_left = insert_time + self.delay - time.monotonic()
-            while time_left > 0:
-                time.sleep(time_left)
-                time_left = insert_time + self.delay - time.monotonic()
-
-            # return element if it's still in the queue
-            with self._lock:
-                if len(self._queue) > 0 and self._queue[0][0] is head:
+                head, insert_time, delay = self._queue[0]
+                if not delay:
                     self._queue.popleft()
                     return head
+
+                # Wait on the condition, not time.sleep(), so that
+                # close(), clear() and remove() of the head element wake
+                # this call at once instead of after the remaining delay.
+                time_left = insert_time + self.delay - time.monotonic()
+                if time_left <= 0:
+                    self._queue.popleft()
+                    return head
+                self._not_empty.wait(timeout=time_left)
 
     def find(self, predicate: Callable[[T], bool]) -> T | None:
         """return the first item for which predicate is True,
@@ -94,10 +88,13 @@ class DelayedQueue(Generic[T]):
         """Remove and return the first item for which predicate is True,
         ignoring delay.
         """
-        with self._lock:
+        with self._not_empty:
             i_item = self._index_and_item(predicate)
             if i_item is not None:
                 del self._queue[i_item[0]]
+                # The removed element may be the delayed head a get()
+                # call is waiting on; let it re-check the new head.
+                self._not_empty.notify_all()
                 return i_item[1]
         return None
 
