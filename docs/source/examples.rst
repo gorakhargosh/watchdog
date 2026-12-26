@@ -82,3 +82,17 @@ A common task is to keep a busy directory (such as a ``Downloads`` folder) tidy 
 .. literalinclude:: examples/file_organizer.py
    :language: python
    :linenos:
+
+Hot-Reloading a Config File
+---------------------------
+Long-running services often reload their configuration when the file changes.
+The failure mode to avoid is a half-written or invalid file silently
+replacing a working config. This example keeps the last valid config and
+logs a warning when a reload fails. It also handles editors that save
+atomically by renaming a temporary file over the config::
+
+    python config_reload.py /path/to/directory [config.json]
+
+.. literalinclude:: examples/config_reload.py
+   :language: python
+   :linenos:
