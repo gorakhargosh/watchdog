@@ -631,6 +631,24 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "gaminbhoot",
+      "name": "Jay Joshi",
+      "avatar_url": "https://avatars.githubusercontent.com/u/99573111?v=4",
+      "profile": "https://github.com/gaminbhoot",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
+      "login": "luhenry",
+      "name": "Ludovic Henry",
+      "avatar_url": "https://avatars.githubusercontent.com/u/660779?v=4",
+      "profile": "https://blog.ludovic.dev/",
+      "contributions": [
+        "code"
+      ]
     }
   ],
   "contributorsPerLine": 7,

@@ -166,6 +166,7 @@ class InotifyWatchGroup(WatchCallback):
     _id: CallbackId = field(init=False)
 
     _is_active: bool = field(default=False, init=False)
+    _error: Exception | None = field(default=None, init=False)
 
     _tree: WatchTree[WatchDescriptor] = field(init=False)
 
@@ -224,7 +225,13 @@ class InotifyWatchGroup(WatchCallback):
         paired move event. If this buffer has been closed, raise the Closed
         exception.
         """
-        return self._move_event_grouper.read_event()
+        event = self._move_event_grouper.read_event()
+        if event is None:
+            with self._lock:
+                error = self._error
+            if error is not None:
+                raise error
+        return event
 
     def enqueue_flush(self, done: threading.Event) -> bool:
         """Enqueue a FIFO flush marker after all events currently in the watch group."""
@@ -237,6 +244,15 @@ class InotifyWatchGroup(WatchCallback):
                 return
             overflow = InotifyEvent(_INVALID_WD, InotifyConstants.IN_Q_OVERFLOW, 0, b"")
             self._move_event_grouper.put_event(PathedInotifyEvent(overflow, self.path))
+
+    def on_error(self, error: Exception) -> None:
+        """Record a fatal ``InotifyFD`` error and wake any blocked :meth:`read_event` caller."""
+        with self._lock:
+            if not self.is_active or self._error is not None:
+                return
+            self._error = error
+            self._is_active = False
+        self._move_event_grouper.close()
 
     def on_watch_deleted(self, wd: WatchDescriptor) -> None:
         """Called when a watch that this callback is registered at is removed.
