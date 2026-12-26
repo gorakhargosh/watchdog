@@ -338,7 +338,16 @@ def test_reused_inode_replacement_emits_delete_and_create(p, event_queue, was_di
     assert events == {deleted_cls(path), created_cls(path)}
 
 
-def test_file_watch_emits_deleted_when_parent_dir_removed(p, event_queue):
+@pytest.mark.parametrize(
+    "steps",
+    [
+        lambda emitter, parent, target: rm(parent, recursive=True),
+        lambda emitter, parent, target: (os.unlink(target), emitter.queue_events(0), rm(parent, recursive=True)),
+        lambda emitter, parent, target: (rm(parent, recursive=True), touch(parent)),
+    ],
+    ids=["parent_removed", "file_removed_before_parent", "parent_replaced_by_file"],
+)
+def test_file_watch_emits_deleted_and_stops_when_parent_gone(p, event_queue, steps):
     parent = p("parent")
     target = p("parent", "watched.txt")
     mkdir(parent)
@@ -347,54 +356,7 @@ def test_file_watch_emits_deleted_when_parent_dir_removed(p, event_queue):
     watch = ObservedWatch(target, recursive=False)
     emitter = Emitter(event_queue, watch)
     emitter.on_thread_start()
-    rm(parent, recursive=True)
-    emitter.queue_events(0)
-
-    events = []
-    while not event_queue.empty():
-        event, _ = event_queue.get_nowait()
-        events.append(event)
-
-    assert [e for e in events if isinstance(e, FileDeletedEvent)] == [FileDeletedEvent(watch.resolved_path)]
-    assert not any(isinstance(e, DirDeletedEvent) for e in events)
-    assert not emitter.should_keep_running()
-
-
-def test_file_watch_no_duplicate_deleted_when_file_removed_before_parent(p, event_queue):
-    parent = p("parent")
-    target = p("parent", "watched.txt")
-    mkdir(parent)
-    touch(target)
-
-    watch = ObservedWatch(target, recursive=False)
-    emitter = Emitter(event_queue, watch)
-    emitter.on_thread_start()
-    os.unlink(target)
-    emitter.queue_events(0)
-    rm(parent, recursive=True)
-    emitter.queue_events(0)
-
-    events = []
-    while not event_queue.empty():
-        event, _ = event_queue.get_nowait()
-        events.append(event)
-
-    assert [e for e in events if isinstance(e, FileDeletedEvent)] == [FileDeletedEvent(watch.resolved_path)]
-    assert not any(isinstance(e, DirDeletedEvent) for e in events)
-    assert not emitter.should_keep_running()
-
-
-def test_file_watch_emits_deleted_and_stops_when_parent_replaced_by_file(p, event_queue):
-    parent = p("parent")
-    target = p("parent", "watched.txt")
-    mkdir(parent)
-    touch(target)
-
-    watch = ObservedWatch(target, recursive=False)
-    emitter = Emitter(event_queue, watch)
-    emitter.on_thread_start()
-    rm(parent, recursive=True)
-    touch(parent)
+    steps(emitter, parent, target)
     emitter.queue_events(0)
 
     events = []
