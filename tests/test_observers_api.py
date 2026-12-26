@@ -976,3 +976,121 @@ def test_emitter_exit_lock_order() -> None:
     finally:
         obs_unsched.stop()
         obs_unsched.join(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("recorded_exc", "emitter_exc", "alive", "ident", "expected"),
+    [
+        pytest.param(None, None, False, None, "pending", id="pending"),
+        pytest.param(None, None, True, 123, "running", id="running"),
+        pytest.param(None, None, False, 123, "stopped", id="stopped"),
+        pytest.param(RuntimeError("x"), None, False, 123, "failed", id="failed-recorded"),
+        pytest.param(None, RuntimeError("y"), True, 123, "failed", id="failed-emitter-attr"),
+    ],
+)
+def test_classify_emitter_state(
+    recorded_exc: Exception | None,
+    emitter_exc: Exception | None,
+    *,
+    alive: bool,
+    ident: int | None,
+    expected: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from watchdog.utils.supervisor import EmitterState, classify_emitter_state
+
+    emitter = Mock(spec=EventEmitter)
+    emitter.exception = emitter_exc
+    emitter.is_alive.return_value = alive
+    emitter.ident = ident
+    assert classify_emitter_state(emitter, recorded_exc) is EmitterState(expected)
+
+
+def test_observer_health_and_states() -> None:
+    """BaseObserver.emitter_states and is_healthy() reflect live emitter states."""
+    from watchdog.utils.supervisor import EmitterState
+
+    clean_stop = threading.Event()
+    fail_now = threading.Event()
+    running_clean = threading.Event()
+    running_fail = threading.Event()
+    running_ok = threading.Event()
+
+    class ControllableEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            path = self.watch.path
+            if path == "/clean":
+                running_clean.set()
+                if clean_stop.wait(timeout):
+                    self.stop()
+            elif path == "/fail":
+                running_fail.set()
+                if fail_now.wait(timeout):
+                    error = RuntimeError("boom")
+                    raise error
+            else:
+                running_ok.set()
+                self.stopped_event.wait(timeout)
+
+    empty_obs = BaseObserver(ControllableEmitter, timeout=0.05)
+    assert empty_obs.emitter_states == {}
+    assert empty_obs.is_healthy() is False
+    empty_obs.start()
+    try:
+        assert empty_obs.is_healthy() is True
+    finally:
+        empty_obs.stop()
+        empty_obs.join(timeout=2.0)
+    assert empty_obs.is_healthy() is False
+
+    obs = BaseObserver(ControllableEmitter, timeout=0.05)
+    w_ok = obs.schedule(FileSystemEventHandler(), "/ok")
+    w_clean = obs.schedule(FileSystemEventHandler(), "/clean")
+    w_fail = obs.schedule(FileSystemEventHandler(), "/fail")
+
+    assert obs.emitter_states == {
+        w_ok: EmitterState.PENDING,
+        w_clean: EmitterState.PENDING,
+        w_fail: EmitterState.PENDING,
+    }
+    assert obs.is_healthy() is False
+
+    obs.start()
+    try:
+        assert running_ok.wait(timeout=2.0)
+        assert running_clean.wait(timeout=2.0)
+        assert running_fail.wait(timeout=2.0)
+        assert obs.emitter_states == {
+            w_ok: EmitterState.RUNNING,
+            w_clean: EmitterState.RUNNING,
+            w_fail: EmitterState.RUNNING,
+        }
+        assert obs.is_healthy() is True
+
+        # Clean emitter exit -> STOPPED (no exception recorded), observer unhealthy.
+        clean_stop.set()
+        e_clean = next(e for e in obs.emitters if e.watch == w_clean)
+        e_clean.join(timeout=2.0)
+        assert obs.emitter_states[w_clean] is EmitterState.STOPPED
+        assert w_clean not in obs.exceptions
+        assert obs.is_healthy() is False
+
+        # Unhandled emitter exception -> FAILED, observer unhealthy.
+        fail_now.set()
+        e_fail = next(e for e in obs.emitters if e.watch == w_fail)
+        e_fail.join(timeout=2.0)
+        assert obs.emitter_states[w_fail] is EmitterState.FAILED
+        assert w_fail in obs.exceptions
+        assert obs.is_healthy() is False
+
+        # Unscheduling the stopped and failed watches restores healthy state.
+        obs.unschedule(w_clean)
+        obs.unschedule(w_fail)
+        assert obs.emitter_states == {w_ok: EmitterState.RUNNING}
+        assert obs.is_healthy() is True
+    finally:
+        obs.stop()
+        obs.join(timeout=2.0)
+    assert obs.is_healthy() is False
+    assert obs.emitter_states == {}
