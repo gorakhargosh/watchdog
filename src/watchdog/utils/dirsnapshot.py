@@ -108,6 +108,16 @@ class DirectorySnapshotDiff:
 
             return True
 
+        def is_modified(ref_path: bytes | str, new_path: bytes | str) -> bool:
+            # Float mtimes can round distinct nanosecond timestamps to the same value.
+            ref_ns = getattr(ref.stat_info(ref_path), "st_mtime_ns", None)
+            new_ns = getattr(snapshot.stat_info(new_path), "st_mtime_ns", None)
+            if ref_ns is not None and new_ns is not None:
+                mtime_changed = ref_ns != new_ns
+            else:
+                mtime_changed = ref.mtime(ref_path) != snapshot.mtime(new_path)
+            return mtime_changed or ref.size(ref_path) != snapshot.size(new_path)
+
         # Paths present in both snapshots may refer to different entries even
         # when the inode has been reused. Treat those as replacements, too.
         for path in ref.paths & snapshot.paths:
@@ -165,13 +175,13 @@ class DirectorySnapshotDiff:
         attrib: set[bytes | str] = set()
         for path in ref.paths & snapshot.paths:
             if get_inode(ref, path) == get_inode(snapshot, path) and is_same_entry(path, path):
-                if ref.mtime(path) != snapshot.mtime(path) or ref.size(path) != snapshot.size(path):
+                if is_modified(path, path):
                     modified.add(path)
                 if self.is_attrib_modified(ref.stat_info(path), snapshot.stat_info(path)):
                     attrib.add(path)
 
         for old_path, new_path in moved:
-            if ref.mtime(old_path) != snapshot.mtime(new_path) or ref.size(old_path) != snapshot.size(new_path):
+            if is_modified(old_path, new_path):
                 modified.add(old_path)
             if self.is_attrib_modified(ref.stat_info(old_path), snapshot.stat_info(new_path)):
                 attrib.add(old_path)
