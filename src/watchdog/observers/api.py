@@ -13,6 +13,7 @@ from watchdog.events import FileSystemMovedEvent
 from watchdog.utils import BaseThread
 from watchdog.utils.bricks import _EMPTY, SkipRepeatsQueue
 from watchdog.utils.errors import ExceptionSource, is_recoverable_error
+from watchdog.utils.supervisor import EmitterState, classify_emitter_state
 
 if TYPE_CHECKING:
     import types
@@ -422,6 +423,29 @@ class BaseObserver(EventDispatcher):
         """Snapshot of the most recent unhandled emitter exception per watch."""
         with self._exceptions_lock:
             return dict(self._emitter_exceptions)
+
+    @property
+    def emitter_states(self) -> dict[ObservedWatch, EmitterState]:
+        """Snapshot of the current :class:`~watchdog.utils.supervisor.EmitterState` per watch."""
+        with self._exceptions_lock:
+            return {
+                watch: classify_emitter_state(emitter, self._emitter_exceptions.get(watch))
+                for watch, emitter in self._emitter_for_watch.items()
+            }
+
+    def is_healthy(self) -> bool:
+        """Return ``True`` if the dispatcher and every scheduled emitter are running.
+
+        Unlike ``is_alive()`` (which only reflects the dispatcher thread),
+        this returns ``False`` if any scheduled emitter is pending, stopped, or
+        failed. Returns ``True`` for a running observer with no scheduled watches.
+        """
+        states = self.emitter_states
+        return (
+            self.is_alive()
+            and self.should_keep_running()
+            and all(state is EmitterState.RUNNING for state in states.values())
+        )
 
     def _on_emitter_exit(self, emitter: EventEmitter, exc: Exception | None) -> None:
         """Internal lifecycle hook called when an emitter thread exits.
