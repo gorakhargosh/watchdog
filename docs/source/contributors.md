@@ -96,6 +96,7 @@
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://blog.ludovic.dev/"><img src="https://avatars.githubusercontent.com/u/660779?v=4&size=70" width="70px" height="70px" alt="Ludovic Henry"/><br /><sub><b>Ludovic Henry</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=luhenry" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/34823"><img src="https://avatars.githubusercontent.com/u/68489755?v=4&size=70" width="70px" height="70px" alt="kostin"/><br /><sub><b>kostin</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=34823" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>
