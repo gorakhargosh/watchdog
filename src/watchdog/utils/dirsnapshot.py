@@ -36,7 +36,7 @@ import errno
 import os
 import sys
 from collections import defaultdict
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISLNK
 from typing import TYPE_CHECKING
 
 from watchdog.utils import platform
@@ -447,10 +447,25 @@ class DirectorySnapshot:
 
         entries = []
         for p in paths:
-            with contextlib.suppress(OSError):
-                entry = (p, self.stat(p))
-                entries.append(entry)
-                yield entry
+            try:
+                st = self.stat(p)
+            except OSError:
+                # A broken symlink fails stat() on every poll, unlike an entry
+                # that merely vanished mid-walk. Record the link itself (via
+                # lstat) so its creation and deletion are reported, matching
+                # the native observers. Only for the default stat: a custom
+                # stat (e.g. a VFS) keeps full control of what it reports.
+                if self.stat is not os.stat:
+                    continue
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if not S_ISLNK(st.st_mode):
+                    continue
+            entry = (p, st)
+            entries.append(entry)
+            yield entry
 
         if self.recursive:
             for path, st in entries:
