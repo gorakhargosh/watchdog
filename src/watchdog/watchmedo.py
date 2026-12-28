@@ -385,9 +385,12 @@ def tricks_generate_yaml(args: Namespace) -> None:
             content = header + content
         sys.stdout.write(content)
     else:
-        if not os.path.exists(args.append_to_file):
-            content = header + content
         with open(args.append_to_file, "a", encoding="utf-8") as file:
+            if file.tell() == 0:
+                file.write(header)
+            elif content:
+                # The last YAML entry may not end with a newline.
+                file.write("\n")
             file.write(content)
 
 
