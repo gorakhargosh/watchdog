@@ -108,6 +108,19 @@ def test_observer__repr__():
     assert repr(observed_watch) == repr_str
 
 
+def test_schedule_with_one_shot_event_filter(tmp_path: Path) -> None:
+    observer = BaseObserver(EventEmitter)
+    watch = observer.schedule(FileSystemEventHandler(), tmp_path, event_filter=iter([FileModifiedEvent]))
+    emitter = next(iter(observer.emitters))
+    event = FileModifiedEvent(str(tmp_path / "example.txt"))
+
+    emitter.queue_event(FileOpenedEvent(event.src_path))
+    emitter.queue_event(event)
+
+    assert observer.event_queue.get_nowait() == (event, watch)
+    assert observer.event_queue.empty()
+
+
 def test_event_emitter():
     event_queue = EventQueue()
     watch = ObservedWatch("/foobar", recursive=True)
