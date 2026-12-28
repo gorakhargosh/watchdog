@@ -110,13 +110,25 @@ class DirectorySnapshotDiff:
 
             return True
 
+        def is_modified(ref_st: os.stat_result, new_st: os.stat_result) -> bool:
+            # Float mtimes can round distinct nanosecond timestamps to the same value.
+            ref_ns = getattr(ref_st, "st_mtime_ns", None)
+            new_ns = getattr(new_st, "st_mtime_ns", None)
+            if ref_ns is not None and new_ns is not None:
+                mtime_changed = ref_ns != new_ns
+            else:
+                mtime_changed = ref_st.st_mtime != new_st.st_mtime
+            return mtime_changed or ref_st.st_size != new_st.st_size
+
         modified: set[bytes | str] = set()
         attrib: set[bytes | str] = set()
 
-        def check_modified(old_path: bytes | str, new_path: bytes | str) -> None:
-            if ref.mtime(old_path) != snapshot.mtime(new_path) or ref.size(old_path) != snapshot.size(new_path):
+        def record_changes(old_path: bytes | str, new_path: bytes | str) -> None:
+            ref_st = ref.stat_info(old_path)
+            new_st = snapshot.stat_info(new_path)
+            if is_modified(ref_st, new_st):
                 modified.add(old_path)
-            if self.is_attrib_modified(ref.stat_info(old_path), snapshot.stat_info(new_path)):
+            if self.is_attrib_modified(ref_st, new_st):
                 attrib.add(old_path)
 
         # Paths present in both snapshots may refer to different entries even
@@ -128,7 +140,7 @@ class DirectorySnapshotDiff:
                 created.add(path)
                 deleted.add(path)
             else:
-                check_modified(path, path)
+                record_changes(path, path)
 
         # Release the path sets before grouping moves by inode.
         del ref_paths, snapshot_paths
@@ -176,9 +188,7 @@ class DirectorySnapshotDiff:
         for old_path, new_path in moved:
             deleted.discard(old_path)
             created.discard(new_path)
-
-        for old_path, new_path in moved:
-            check_modified(old_path, new_path)
+            record_changes(old_path, new_path)
 
         self._dirs_created = [path for path in created if snapshot.isdir(path)]
         self._dirs_deleted = [path for path in deleted if ref.isdir(path)]

@@ -977,3 +977,32 @@ def test_fsevents_flush_concurrent_with_stop_and_callback(p: P) -> None:
         release_callback.set()
         s.stop()
         runner.join(timeout=5)
+
+
+@pytest.mark.parametrize("path_kind", ["symlink", "relative", "bytes_symlink"])
+def test_suppress_history_uses_canonical_watch_path(tmp_path, monkeypatch, path_kind: str) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    existing = real_dir / "existing.txt"
+    existing.write_text("hello")
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+
+    if path_kind == "symlink":
+        watch_path: str | bytes = str(link_dir)
+    elif path_kind == "bytes_symlink":
+        watch_path = os.fsencode(link_dir)
+    else:
+        monkeypatch.chdir(real_dir)
+        watch_path = "."
+
+    event_queue = EventQueue()
+    emitter = FSEventsEmitter(event_queue, ObservedWatch(watch_path, recursive=True), suppress_history=True)
+    emitter._start_time = time.monotonic()  # noqa: SLF001
+    emitter.on_thread_start()
+
+    real_file = os.path.realpath(existing)
+    native_event = _fsevents.NativeEvent(real_file, os.stat(real_file).st_ino, 0x100 | 0x10000, 1)
+    emitter.queue_events(0, [native_event])
+
+    assert event_queue.empty()

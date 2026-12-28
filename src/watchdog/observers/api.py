@@ -13,10 +13,11 @@ from watchdog.events import FileSystemMovedEvent
 from watchdog.utils import BaseThread
 from watchdog.utils.bricks import _EMPTY, SkipRepeatsQueue
 from watchdog.utils.errors import ExceptionSource, is_recoverable_error
+from watchdog.utils.supervisor import EmitterState, classify_emitter_state
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from typing import Any, Self
 
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
@@ -423,6 +424,29 @@ class BaseObserver(EventDispatcher):
         with self._exceptions_lock:
             return dict(self._emitter_exceptions)
 
+    @property
+    def emitter_states(self) -> dict[ObservedWatch, EmitterState]:
+        """Snapshot of the current :class:`~watchdog.utils.supervisor.EmitterState` per watch."""
+        with self._exceptions_lock:
+            return {
+                watch: classify_emitter_state(emitter, self._emitter_exceptions.get(watch))
+                for watch, emitter in self._emitter_for_watch.items()
+            }
+
+    def is_healthy(self) -> bool:
+        """Return ``True`` if the dispatcher and every scheduled emitter are running.
+
+        Unlike ``is_alive()`` (which only reflects the dispatcher thread),
+        this returns ``False`` if any scheduled emitter is pending, stopped, or
+        failed. Returns ``True`` for a running observer with no scheduled watches.
+        """
+        states = self.emitter_states
+        return (
+            self.is_alive()
+            and self.should_keep_running()
+            and all(state is EmitterState.RUNNING for state in states.values())
+        )
+
     def _on_emitter_exit(self, emitter: EventEmitter, exc: Exception | None) -> None:
         """Internal lifecycle hook called when an emitter thread exits.
 
@@ -601,7 +625,7 @@ class BaseObserver(EventDispatcher):
         path: str | Path,
         *,
         recursive: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
     ) -> ObservedWatch:
         """Schedules watching a path and calls appropriate methods specified
@@ -639,6 +663,9 @@ class BaseObserver(EventDispatcher):
                 error = "Cannot schedule a watch while the observer is draining"
                 raise RuntimeError(error)
 
+            # Both the watch and the emitter consume the filter, which may be an iterator.
+            if event_filter is not None:
+                event_filter = list(event_filter)
             watch = ObservedWatch(path, recursive=recursive, event_filter=event_filter, follow_symlink=follow_symlink)
 
             # If we don't have an emitter for this watch already, create it.

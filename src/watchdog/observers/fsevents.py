@@ -35,6 +35,7 @@ from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIM
 from watchdog.utils.dirsnapshot import DirectorySnapshot
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
@@ -416,8 +417,7 @@ class FSEventsEmitter(EventEmitter):
 
     def on_thread_start(self) -> None:
         if self.suppress_history:
-            watch_path = os.fsdecode(self.watch.path) if isinstance(self.watch.path, bytes) else self.watch.path
-            self._starting_state = DirectorySnapshot(watch_path)
+            self._starting_state = DirectorySnapshot(os.fsdecode(self._absolute_watch_path))
 
     def _encode_path(self, path: bytes | str) -> bytes | str:
         """Encode path only if bytes were passed to this emitter."""
@@ -450,7 +450,7 @@ class FSEventsObserver(BaseObserver):
         *,
         recursive: bool = False,
         follow_symlink: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
     ) -> ObservedWatch:
         # Fix for issue #26: Trace/BPT error when given a unicode path
         # string. https://github.com/gorakhargosh/watchdog/issues#issue/26
