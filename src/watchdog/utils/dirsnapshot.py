@@ -108,6 +108,16 @@ class DirectorySnapshotDiff:
 
             return True
 
+        def is_modified(ref_st: os.stat_result, new_st: os.stat_result) -> bool:
+            # Float mtimes can round distinct nanosecond timestamps to the same value.
+            ref_ns = getattr(ref_st, "st_mtime_ns", None)
+            new_ns = getattr(new_st, "st_mtime_ns", None)
+            if ref_ns is not None and new_ns is not None:
+                mtime_changed = ref_ns != new_ns
+            else:
+                mtime_changed = ref_st.st_mtime != new_st.st_mtime
+            return mtime_changed or ref_st.st_size != new_st.st_size
+
         # Paths present in both snapshots may refer to different entries even
         # when the inode has been reused. Treat those as replacements, too.
         for path in ref.paths & snapshot.paths:
@@ -165,15 +175,19 @@ class DirectorySnapshotDiff:
         attrib: set[bytes | str] = set()
         for path in ref.paths & snapshot.paths:
             if get_inode(ref, path) == get_inode(snapshot, path) and is_same_entry(path, path):
-                if ref.mtime(path) != snapshot.mtime(path) or ref.size(path) != snapshot.size(path):
+                ref_st = ref.stat_info(path)
+                new_st = snapshot.stat_info(path)
+                if is_modified(ref_st, new_st):
                     modified.add(path)
-                if self.is_attrib_modified(ref.stat_info(path), snapshot.stat_info(path)):
+                if self.is_attrib_modified(ref_st, new_st):
                     attrib.add(path)
 
         for old_path, new_path in moved:
-            if ref.mtime(old_path) != snapshot.mtime(new_path) or ref.size(old_path) != snapshot.size(new_path):
+            ref_st = ref.stat_info(old_path)
+            new_st = snapshot.stat_info(new_path)
+            if is_modified(ref_st, new_st):
                 modified.add(old_path)
-            if self.is_attrib_modified(ref.stat_info(old_path), snapshot.stat_info(new_path)):
+            if self.is_attrib_modified(ref_st, new_st):
                 attrib.add(old_path)
 
         self._dirs_created = [path for path in created if snapshot.isdir(path)]

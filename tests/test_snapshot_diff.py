@@ -29,6 +29,28 @@ def wait():
         time.sleep(0.5)
 
 
+@pytest.mark.parametrize("renamed", [False, True])
+def test_detect_submicrosecond_mtime_change(tmp_path, renamed):
+    source = tmp_path / "source"
+    source.write_bytes(b"a")
+    timestamp = 1_700_000_000_000_000_000
+    os.utime(source, ns=(timestamp, timestamp))
+    before = source.stat()
+    ref = DirectorySnapshot(str(tmp_path))
+
+    target = source.rename(tmp_path / "target") if renamed else source
+    target.write_bytes(b"b")
+    os.utime(target, ns=(timestamp, timestamp + 100))
+    after = target.stat()
+    if before.st_mtime_ns == after.st_mtime_ns:
+        pytest.skip("filesystem does not preserve this submicrosecond timestamp change")
+    assert before.st_mtime == after.st_mtime
+
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(str(tmp_path)))
+    assert diff.files_modified == [str(source)]
+    assert diff.files_moved == ([(str(source), str(target))] if renamed else [])
+
+
 def test_pickle(p):
     """It should be possible to pickle a snapshot."""
     mkdir(p("dir1"))
