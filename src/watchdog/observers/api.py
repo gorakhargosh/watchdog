@@ -16,7 +16,7 @@ from watchdog.utils.errors import ExceptionSource, is_recoverable_error
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from typing import Any, Self
 
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
@@ -601,7 +601,7 @@ class BaseObserver(EventDispatcher):
         path: str | Path,
         *,
         recursive: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
     ) -> ObservedWatch:
         """Schedules watching a path and calls appropriate methods specified
@@ -639,6 +639,9 @@ class BaseObserver(EventDispatcher):
                 error = "Cannot schedule a watch while the observer is draining"
                 raise RuntimeError(error)
 
+            # Both the watch and the emitter consume the filter, which may be an iterator.
+            if event_filter is not None:
+                event_filter = list(event_filter)
             watch = ObservedWatch(path, recursive=recursive, event_filter=event_filter, follow_symlink=follow_symlink)
 
             # If we don't have an emitter for this watch already, create it.
