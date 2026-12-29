@@ -345,6 +345,23 @@ def test_empty_snapshot(p, ignore_device, reverse):
     assert sorted(getattr(diff, f"dirs_{kind}")) == sorted([p(""), p("b"), p("b", "c")])
 
 
+def test_snapshot_diff_respects_overridden_paths(p):
+    hidden = p("hidden")
+
+    class FilteredSnapshot(DirectorySnapshot):
+        @property
+        def paths(self):
+            return super().paths - {hidden}
+
+    touch(hidden)
+    touch(p("visible"))
+    full = DirectorySnapshot(p(""))
+    filtered = FilteredSnapshot(p(""))
+
+    assert DirectorySnapshotDiff(full, filtered).files_deleted == [hidden]
+    assert DirectorySnapshotDiff(filtered, full).files_created == [hidden]
+
+
 def test_attrib_on_chmod(p):
     touch(p("a"))
     mkdir(p("dir1"))

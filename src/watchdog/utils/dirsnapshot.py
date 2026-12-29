@@ -79,10 +79,11 @@ class DirectorySnapshotDiff:
         *,
         ignore_device: bool = False,
     ) -> None:
-        ref_paths = ref.paths
-        snapshot_paths = snapshot.paths
-        created = snapshot_paths - ref_paths
-        deleted = ref_paths - snapshot_paths
+        # Only use the backing mappings for plain snapshots. Subclasses can override paths.
+        ref_paths = ref._stat_info if type(ref) is DirectorySnapshot else ref.paths  # noqa: SLF001
+        snapshot_paths = snapshot._stat_info if type(snapshot) is DirectorySnapshot else snapshot.paths  # noqa: SLF001
+        created = {path for path in snapshot_paths if path not in ref_paths}
+        deleted: set[bytes | str] = set()
 
         if ignore_device:
 
@@ -135,14 +136,14 @@ class DirectorySnapshotDiff:
         # when the inode has been reused. Treat those as replacements, too.
         for path in ref_paths:
             if path not in snapshot_paths:
-                continue
-            if get_inode(ref, path) != get_inode(snapshot, path) or not is_same_entry(path, path):
+                deleted.add(path)
+            elif get_inode(ref, path) != get_inode(snapshot, path) or not is_same_entry(path, path):
                 created.add(path)
                 deleted.add(path)
             else:
                 record_changes(path, path)
 
-        # Release the path sets before grouping moves by inode.
+        # Release any path sets returned by subclasses before grouping moves.
         del ref_paths, snapshot_paths
 
         # find moved paths
