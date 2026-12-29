@@ -345,6 +345,23 @@ def test_empty_snapshot(p, ignore_device, reverse):
     assert sorted(getattr(diff, f"dirs_{kind}")) == sorted([p(""), p("b"), p("b", "c")])
 
 
+def test_snapshot_diff_respects_overridden_paths(p):
+    hidden = p("hidden")
+
+    class FilteredSnapshot(DirectorySnapshot):
+        @property
+        def paths(self):
+            return super().paths - {hidden}
+
+    touch(hidden)
+    touch(p("visible"))
+    full = DirectorySnapshot(p(""))
+    filtered = FilteredSnapshot(p(""))
+
+    assert DirectorySnapshotDiff(full, filtered).files_deleted == [hidden]
+    assert DirectorySnapshotDiff(filtered, full).files_created == [hidden]
+
+
 def test_attrib_on_chmod(p):
     touch(p("a"))
     mkdir(p("dir1"))
@@ -401,6 +418,19 @@ def _fake_snapshot(root: str, entries: dict[str, tuple]) -> DirectorySnapshot:
     snapshot = DirectorySnapshot(root, recursive=False, stat=stats.__getitem__, listdir=fake_listdir)
     snapshot._birthtimes.update(birthtimes)  # noqa: SLF001
     return snapshot
+
+
+def test_modified_file_rotated_over_an_existing_file(p: Any) -> None:
+    ref = _fake_snapshot(p(""), {"log": (42, 10, 1, False), "log.1": (43, 11, 1, False)})
+    # Append to log, rotate it to log.1, then start a new log. Both names still exist.
+    snapshot = _fake_snapshot(p(""), {"log": (44, 0, 2, False), "log.1": (42, 12, 2, False)})
+
+    diff = DirectorySnapshotDiff(ref, snapshot)
+
+    assert diff.files_moved == [(p("log"), p("log.1"))]
+    assert diff.files_created == [p("log")]
+    assert diff.files_deleted == [p("log.1")]
+    assert diff.files_modified == [p("log")]
 
 
 @pytest.mark.parametrize(
