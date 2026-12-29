@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
 
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
@@ -396,12 +397,14 @@ class FSEventsEmitter(EventEmitter):
     def run(self) -> None:
         self._start_time = time.monotonic()
         exit_error: Exception | None = None
+        is_startup_failure = False
         try:
             self._stream.run(self.events_callback, self._stream_started.set)
         except BaseException as error:
             if not self._stream_started.is_set():
                 # Startup failures are raised synchronously by start(); do not also
                 # route them as asynchronous post-start exits through _notify_exit().
+                is_startup_failure = True
                 self._startup_error = error
                 if isinstance(error, Exception):
                     self._exception = error
@@ -413,7 +416,8 @@ class FSEventsEmitter(EventEmitter):
                 raise
         finally:
             self._stream_started.set()
-            self._notify_exit(exit_error)
+            if not is_startup_failure:
+                self._notify_exit(exit_error)
 
     def on_thread_start(self) -> None:
         if self.suppress_history:
@@ -440,8 +444,9 @@ class FSEventsObserver(BaseObserver):
         *,
         timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
         latency: Seconds = DEFAULT_FSEVENTS_LATENCY,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
     ) -> None:
-        super().__init__(FSEventsEmitter, timeout=timeout, latency=latency)
+        super().__init__(FSEventsEmitter, timeout=timeout, latency=latency, restart_policy=restart_policy)
 
     def schedule(
         self,

@@ -27,6 +27,7 @@ from watchdog.observers.winapi import WATCHDOG_FILE_NOTIFY_FLAGS, DirectoryChang
 from watchdog.utils.flush import wait_for_flush
 
 if TYPE_CHECKING:
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEvent
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.observers.winapi import WinAPINativeEvent
@@ -240,9 +241,11 @@ class WindowsApiObserver(BaseObserver):
         *,
         timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
         notify_filter: int = WATCHDOG_FILE_NOTIFY_FLAGS,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
     ) -> None:
         super().__init__(
             WindowsApiEmitter,
             timeout=timeout,
             notify_filter=_require_notify_filter(notify_filter),
+            restart_policy=restart_policy,
         )

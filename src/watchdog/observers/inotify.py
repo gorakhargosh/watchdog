@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
     from pathlib import Path
 
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEventCtor
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
@@ -841,10 +842,16 @@ class InotifyObserver(BaseObserver):
     resource-limit errors are therefore raised by :meth:`schedule`.
     """
 
-    def __init__(self, *, timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT, generate_full_events: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
+        generate_full_events: bool = False,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
+    ) -> None:
         self._inotify_fd: InotifyFD | None = None
         cls = InotifyFullEmitter if generate_full_events else InotifyEmitter
-        super().__init__(cls, timeout=timeout)
+        super().__init__(cls, timeout=timeout, restart_policy=restart_policy)
 
     def schedule(
         self,
@@ -863,6 +870,7 @@ class InotifyObserver(BaseObserver):
                 inotify_fd = InotifyFD()
                 inotify_fd.start()
                 self._inotify_fd = inotify_fd
+                # TODO: Recreate shared InotifyFD on revival if it fails with a recoverable OSError.
                 self._emitter_kwargs["inotify_fd"] = inotify_fd
             return super().schedule(
                 event_handler,
