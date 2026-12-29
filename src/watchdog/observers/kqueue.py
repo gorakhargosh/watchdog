@@ -90,6 +90,7 @@ from watchdog.utils.dirsnapshot import DirectorySnapshot, EmptyDirectorySnapshot
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEvent
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
@@ -734,5 +735,10 @@ class KqueueObserver(BaseObserver):
     calls to event handlers.
     """
 
-    def __init__(self, *, timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT) -> None:
-        super().__init__(KqueueEmitter, timeout=timeout)
+    def __init__(
+        self,
+        *,
+        timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
+    ) -> None:
+        super().__init__(KqueueEmitter, timeout=timeout, restart_policy=restart_policy)
