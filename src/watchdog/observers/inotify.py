@@ -117,7 +117,7 @@ from watchdog.utils.flush import wait_for_flush
 from watchdog.utils.watch_tree import INVALID_WATCH_DESCRIPTOR, DirNode, WatchTree
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
     from pathlib import Path
 
     from watchdog.events import FileSystemEventCtor
@@ -852,7 +852,7 @@ class InotifyObserver(BaseObserver):
         path: str | Path,
         *,
         recursive: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
     ) -> ObservedWatch:
         # Empty observers need neither a kernel instance nor a reader thread.

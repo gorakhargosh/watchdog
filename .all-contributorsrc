@@ -649,6 +649,24 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "34823",
+      "name": "kostin",
+      "avatar_url": "https://avatars.githubusercontent.com/u/68489755?v=4",
+      "profile": "https://github.com/34823",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
+      "login": "lux-liang",
+      "name": "Jialiang Liang",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249971141?v=4",
+      "profile": "https://github.com/lux-liang",
+      "contributions": [
+        "code"
+      ]
     }
   ],
   "contributorsPerLine": 7,
