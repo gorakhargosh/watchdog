@@ -511,6 +511,50 @@ def test_auto_restart_stop_does_not_leak_watcher_started_during_restart(tmpdir, 
             trick.process_watcher.join()
 
 
+def test_auto_restart_process_started_during_shutdown_can_be_stopped(tmpdir, capfd, monkeypatch):
+    """A restart in flight when a termination signal arrives still starts a process.
+
+    That process must not inherit ignored signals: it could not be stopped with
+    them, and was killed after ``kill_after`` seconds.
+    """
+    script = os.path.join(tmpdir, "auto-test-ignored-signals.py")
+    with open(script, "w") as f:
+        f.write(
+            "import signal, time\n"
+            "names = [n for n in ('SIGHUP', 'SIGINT', 'SIGTERM') if hasattr(signal, n)]\n"
+            "ignored = [n for n in names if signal.getsignal(getattr(signal, n)) == signal.SIG_IGN]\n"
+            "print('+++++ ignored:', ignored, flush=True)\n"
+            "print('+++++ started', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+
+    captured = []
+
+    def observe_with_restart_during_shutdown(observer, handler, pathnames, *, recursive):
+        assert wait_for_marker_count(capfd, captured, "+++++ started", 1)
+        with pytest.raises(WatchdogShutdownError):
+            signal.raise_signal(signal.SIGTERM)
+        # What the observer thread does when it is still handling an event.
+        handler.on_any_event(FileModifiedEvent("foo/bar.baz"))
+        # Further signals must not interrupt the shutdown.
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
+        assert wait_for_marker_count(capfd, captured, "+++++ started", 2)
+
+    monkeypatch.setattr(watchmedo, "observe_with", observe_with_restart_during_shutdown)
+
+    signums = [getattr(signal, name) for name in ("SIGHUP", "SIGINT", "SIGTERM") if hasattr(signal, name)]
+    old_handlers = {signum: signal.getsignal(signum) for signum in signums}
+    try:
+        watchmedo.auto_restart(watchmedo.cli.parse_args(["auto-restart", "--kill-after", "2", sys.executable, script]))
+        assert all(signal.getsignal(signum) == signal.SIG_IGN for signum in signums)
+    finally:
+        for signum, old_handler in old_handlers.items():
+            signal.signal(signum, old_handler)
+
+    assert "".join(captured).splitlines().count("+++++ ignored: []") == 2
+
+
 def test_auto_restart_arg_parsing_basic():
     args = watchmedo.cli.parse_args(["auto-restart", "-d", ".", "--recursive", "--debug-force-polling", "cmd"])
     assert args.func is watchmedo.auto_restart
