@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import stat
 import time
 from queue import Empty
@@ -409,6 +410,33 @@ def test_separate_consecutive_moves(
         else:
             ec.add(FileDeletedEvent, "dir1/a")
             ec.add(FileCreatedEvent, "dir1/d")
+
+
+def test_recursive_off_nested_dir(
+    p: P,
+    event_queue: TestEventQueue,
+    start_watching: StartWatching,
+) -> None:
+    """Copying a nested directory into a non-recursive watch only reports the top-level directory (#585)."""
+    mkdir(p("watched"))
+    mkdir(p("outside", "outer", "inner"), parents=True)
+    mkfile(p("outside", "outer", "inner", "file.txt"))
+
+    start_watching(path=p("watched"), recursive=False)
+    shutil.copytree(p("outside", "outer"), p("watched", "outer"))
+
+    found = []
+    while True:
+        try:
+            found.append(event_queue.get(timeout=2)[0])
+        except Empty:
+            break
+
+    outer = p("watched", "outer")
+    assert DirCreatedEvent(outer) in found
+    nested_prefix = outer + os.sep
+    nested = [event for event in found if str(event.src_path).startswith(nested_prefix)]
+    assert not nested, f"unexpected nested events for recursive=False: {nested!r}"
 
 
 @pytest.mark.skipif(platform.is_bsd(), reason="BSD create another set of events for this test")
