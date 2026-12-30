@@ -148,7 +148,7 @@ jobs:
       python: ${{ matrix.python }}
       test_args: ${{ needs.changes.outputs.test_args }}
 
-  # Windows test matrix: CPython only (skips PyPy)
+  # Windows test matrix: CPython + PyPy
   windows:
     name: 🪟 Windows
     needs: changes
@@ -158,9 +158,6 @@ jobs:
       matrix:
         # Minimal version on master push; full matrix on pull requests
         python: ${{ github.event_name == 'push' && fromJSON(needs.changes.outputs.python_master_windows) || fromJSON(needs.changes.outputs.python) }}
-        exclude:
-          - python: "pypy-3.11"
-          - python: "pypy-3.12"
     uses: ./.github/workflows/test-runner.yml
     with:
       runs-on: windows-latest
@@ -194,7 +191,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run tests in a FreeBSD VM
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         env:
           TEST_ARGS: ${{ needs.changes.outputs.test_args }}
         with:
