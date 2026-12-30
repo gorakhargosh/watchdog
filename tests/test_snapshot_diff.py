@@ -6,6 +6,7 @@ import pickle
 import stat
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -49,6 +50,32 @@ def test_detect_submicrosecond_mtime_change(tmp_path, renamed):
     diff = DirectorySnapshotDiff(ref, DirectorySnapshot(str(tmp_path)))
     assert diff.files_modified == [str(source)]
     assert diff.files_moved == ([(str(source), str(target))] if renamed else [])
+
+
+@pytest.mark.parametrize(
+    ("ref_stat", "new_stat", "modified"),
+    [
+        ({"st_mtime": 1}, {"st_mtime": 1}, False),
+        ({"st_mtime": 1}, {"st_mtime": 2}, True),
+        ({"st_mtime": 1, "st_size": 0}, {"st_mtime": 1}, False),
+        ({"st_mtime": 1}, {"st_mtime": 1, "st_size": 0}, False),
+        ({"st_mtime": 1, "st_size": 0}, {"st_mtime": 1, "st_size": 1}, True),
+    ],
+)
+def test_custom_stat_with_optional_size(p, ref_stat, new_stat, modified):
+    """Only st_dev, st_ino, st_mode and st_mtime are needed from a custom stat function."""
+
+    def take_snapshot(fields):
+        def custom_stat(path):
+            st = os.stat(path)
+            return SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_mode=st.st_mode, **fields)
+
+        return DirectorySnapshot(p(), stat=custom_stat)
+
+    touch(p("file"))
+    diff = DirectorySnapshotDiff(take_snapshot(ref_stat), take_snapshot(new_stat))
+    assert diff.files_modified == ([p("file")] if modified else [])
+    assert diff.dirs_modified == ([p()] if modified else [])
 
 
 def test_pickle(p):
