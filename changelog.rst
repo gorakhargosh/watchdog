@@ -11,6 +11,7 @@ Changelog
 **Other Changes**
 
 - [inotify] Internal refactoring of ``InotifyEmitter`` and ``InotifyWatchGroup``: the watch tree is now a separate ``WatchTree`` class, ``InotifyFullEmitter`` overrides event-building methods instead of passing ``full_events``, and ``_select_event_type()`` moved to ``watchdog.events``. The ``full_events`` keyword argument of ``InotifyEmitter.queue_events()`` and ``build_and_queue_event()`` was removed. (`#1477 <https://github.com/gorakhargosh/watchdog/pull/1477>`__, thanks to @rhaularj)
+- [polling] A watch on a single file now emits a ``FileDeletedEvent`` when the file and its parent directory both disappear between two polls, as the inotify backend already does, instead of a ``DirDeletedEvent`` that the dispatcher dropped. (`#1506 <https://github.com/gorakhargosh/watchdog/issues/1506>`__, thanks to @rahul05ranjan)
 
 7.1.1
 ~~~~~
