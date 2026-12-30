@@ -3,10 +3,12 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import shutil
 import stat
 import threading
 from queue import Empty, Queue
 from time import monotonic, sleep
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -28,6 +30,9 @@ from watchdog.utils import platform
 from watchdog.utils.dirsnapshot import EmptyDirectorySnapshot
 
 from .shell import chmod, mkdir, msize, mv, rm, touch
+
+if TYPE_CHECKING:
+    from .utils import P, TestEventQueue
 
 SLEEP_TIME = 0.5
 
@@ -336,3 +341,25 @@ def test_reused_inode_replacement_emits_delete_and_create(p, event_queue, was_di
             events.add(event)
 
     assert events == {deleted_cls(path), created_cls(path)}
+
+
+def test_recursive_off_nested_dir(p: P, event_queue: TestEventQueue) -> None:
+    """Copying a nested directory into a non-recursive polling watch only reports the top-level directory (#585)."""
+    mkdir(p("watched"))
+    mkdir(p("outside", "outer", "inner"), parents=True)
+    touch(p("outside", "outer", "inner", "file.txt"))
+
+    emitter = Emitter(event_queue, ObservedWatch(p("watched"), recursive=False))
+    emitter.on_thread_start()
+    shutil.copytree(p("outside", "outer"), p("watched", "outer"))
+    emitter.queue_events(0)
+
+    found = []
+    while not event_queue.empty():
+        found.append(event_queue.get_nowait()[0])
+
+    outer = p("watched", "outer")
+    assert DirCreatedEvent(outer) in found
+    nested_prefix = outer + os.sep
+    nested = [event for event in found if str(event.src_path).startswith(nested_prefix)]
+    assert not nested, f"unexpected nested events for recursive=False: {nested!r}"
