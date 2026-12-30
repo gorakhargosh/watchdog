@@ -119,7 +119,13 @@ class DirectorySnapshotDiff:
                 mtime_changed = ref_ns != new_ns
             else:
                 mtime_changed = ref_st.st_mtime != new_st.st_mtime
-            return mtime_changed or ref_st.st_size != new_st.st_size
+            if mtime_changed:
+                return True
+            try:
+                return ref_st.st_size != new_st.st_size
+            except AttributeError:
+                # Custom stat functions don't have to provide st_size.
+                return False
 
         modified: set[bytes | str] = set()
         attrib: set[bytes | str] = set()
