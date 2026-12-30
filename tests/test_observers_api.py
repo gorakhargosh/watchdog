@@ -1,20 +1,30 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from pathlib import Path
 from threading import Event
+from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock, patch
 
 import pytest
 
 from watchdog.events import (
+    DirModifiedEvent,
+    EventsLostEvent,
     FileModifiedEvent,
     FileMovedEvent,
     FileOpenedEvent,
     FileSystemEventHandler,
     LoggingEventHandler,
+    PatternMatchingEventHandler,
 )
 from watchdog.observers.api import BaseObserver, EventDispatcher, EventEmitter, EventQueue, ObservedWatch
+
+if TYPE_CHECKING:
+    from watchdog.events import FileSystemEvent
+    from watchdog.utils import Seconds
 
 
 def test_observer_constructor():
@@ -98,6 +108,19 @@ def test_observer__repr__():
     assert repr(observed_watch) == repr_str
 
 
+def test_schedule_with_one_shot_event_filter(tmp_path: Path) -> None:
+    observer = BaseObserver(EventEmitter)
+    watch = observer.schedule(FileSystemEventHandler(), tmp_path, event_filter=iter([FileModifiedEvent]))
+    emitter = next(iter(observer.emitters))
+    event = FileModifiedEvent(str(tmp_path / "example.txt"))
+
+    emitter.queue_event(FileOpenedEvent(event.src_path))
+    emitter.queue_event(event)
+
+    assert observer.event_queue.get_nowait() == (event, watch)
+    assert observer.event_queue.empty()
+
+
 def test_event_emitter():
     event_queue = EventQueue()
     watch = ObservedWatch("/foobar", recursive=True)
@@ -119,6 +142,88 @@ def test_event_dispatcher():
     time.sleep(1)
     event_dispatcher.stop()
     event_dispatcher.join()
+
+
+@pytest.mark.parametrize("callback", ["on_any_event", "on_modified"])
+def test_dispatch_calls_exception_hook(callback):
+    event = FileModifiedEvent("/foobar")
+    failure = RuntimeError("handler failed")
+    handler = FileSystemEventHandler()
+    hook = Mock()
+    with patch.object(handler, callback, side_effect=failure), patch.object(handler, "on_exception", hook):
+        handler.dispatch(event)
+    hook.assert_called_once_with(event, failure)
+
+
+@pytest.mark.parametrize(
+    ("method", "event"),
+    [
+        ("on_events_lost", EventsLostEvent("/foobar", is_directory=True)),
+        ("is_ignored", FileModifiedEvent("/foobar/file.txt")),
+    ],
+)
+def test_pattern_matching_dispatch_calls_exception_hook(method, event):
+    failure = RuntimeError("matching dispatch failed")
+    handler = PatternMatchingEventHandler()
+    hook = Mock()
+    with patch.object(handler, method, side_effect=failure), patch.object(handler, "on_exception", hook):
+        handler.dispatch(event)
+    hook.assert_called_once_with(event, failure)
+
+
+def test_dispatch_default_exception_logging_and_base_exception(caplog):
+    failure = RuntimeError("boom")
+    handler = FileSystemEventHandler()
+    event = FileModifiedEvent("/foobar/default")
+
+    with (
+        caplog.at_level(logging.ERROR, logger="watchdog.events"),
+        patch.object(handler, "on_modified", side_effect=failure),
+    ):
+        handler.dispatch(event)
+
+    assert len(caplog.records) == 1
+    assert caplog.records[0].exc_info is not None
+    assert caplog.records[0].exc_info[1] is failure
+
+    observer = BaseObserver(EventEmitter)
+    watch = observer.schedule(handler, "/foobar")
+    observer.event_queue.put((event, watch))
+    with (
+        patch.object(handler, "on_modified", side_effect=KeyboardInterrupt),
+        patch.object(handler, "on_exception") as hook,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        observer.dispatch_events(observer.event_queue)
+    hook.assert_not_called()
+    assert observer.event_queue.unfinished_tasks == 0
+
+
+def test_dispatch_events_continues_after_exception_hook_failure(caplog):
+    first = FileModifiedEvent("/foobar/first")
+    second = FileModifiedEvent("/foobar/second")
+    observer = BaseObserver(EventEmitter)
+    handler1, handler2 = LoggingEventHandler(), LoggingEventHandler()
+    watch = observer.schedule(handler1, "/foobar")
+    observer.add_handler_for_watch(handler2, watch)
+    failing, peer = observer._handlers[watch]  # noqa: SLF001
+    failure = RuntimeError("handler failed")
+    hook_failure = ValueError("hook failed")
+
+    with (
+        patch.object(failing, "on_modified", side_effect=[failure, None]),
+        patch.object(failing, "on_exception", side_effect=hook_failure) as hook,
+        patch.object(peer, "on_modified") as other_callback,
+    ):
+        for event in (first, second):
+            observer.event_queue.put((event, watch))
+            observer.dispatch_events(observer.event_queue)
+        hook.assert_called_once_with(first, failure)
+        assert [call.args[0] for call in other_callback.call_args_list] == [first, second]
+
+    assert observer.event_queue.unfinished_tasks == 0
+    assert len(caplog.records) == 1
+    assert caplog.records[0].exc_info[1] is hook_failure
 
 
 def test_observer_basic():
@@ -312,6 +417,7 @@ def test_single_file_dispatch_events(tmp_path: Path):
     observer.dispatch_events(observer.event_queue)
 
     assert events == [mod_event, move_event]
+    assert observer.event_queue.unfinished_tasks == 0
 
 
 def test_symlinked_directory_not_treated_as_file(tmp_path: Path):
@@ -356,6 +462,24 @@ def test_schedule_defers_emitter_start() -> None:
     finally:
         observer.stop()
         observer.join()
+
+
+def test_repeated_start_preserves_running_emitter(caplog: pytest.LogCaptureFixture) -> None:
+    class IdleEmitter(EventEmitter):
+        def queue_events(self, timeout: float) -> None:
+            self.stopped_event.wait(timeout)
+
+    observer = BaseObserver(IdleEmitter)
+    observer.schedule(FileSystemEventHandler(), "/path/to/watch")
+    emitter = next(iter(observer.emitters))
+
+    with observer, caplog.at_level(logging.WARNING, logger="watchdog.observers.api"):
+        observer.start()
+
+        assert observer.is_alive()
+        assert observer.emitters == {emitter}
+        assert emitter.is_alive()
+        assert ("watchdog.observers.api", logging.WARNING, "Observer is already running") in caplog.record_tuples
 
 
 def test_lock_not_held_during_handler_dispatch() -> None:
@@ -499,3 +623,487 @@ def test_observer_start_and_schedule_race() -> None:
             t_sched.join(timeout=1.0)
         observer.stop()
         observer.join(timeout=2.0)
+
+
+class _IdleEmitter(EventEmitter):
+    def queue_events(self, timeout: Seconds) -> None:
+        self.stopped_event.wait(timeout)
+
+
+@pytest.mark.parametrize("drain", [False, True])
+def test_stop_drain(drain: bool) -> None:  # noqa: FBT001
+    """stop(drain=True) dispatches queued events in FIFO order without blocking schedule/unschedule."""
+    entered = threading.Event()
+    release = threading.Event()
+    received: list[str] = []
+
+    class BlockingHandler(FileSystemEventHandler):
+        def on_modified(self, event: DirModifiedEvent | FileModifiedEvent) -> None:
+            received.append(str(event.src_path))
+            if event.src_path == "/path/0":
+                entered.set()
+                release.wait(timeout=5.0)
+
+    observer = BaseObserver(_IdleEmitter, timeout=0.05)
+    watch = observer.schedule(BlockingHandler(), "/path")
+    emitter = next(iter(observer.emitters))
+    for idx in range(4):
+        observer.event_queue.put((FileModifiedEvent(f"/path/{idx}"), watch))
+
+    observer.start()
+    stop_thread = threading.Thread(target=lambda: observer.stop(drain=drain, drain_timeout=5.0))
+    try:
+        if drain:
+            assert entered.wait(timeout=2.0)
+            stop_thread.start()
+            assert emitter.stopped_event.wait(timeout=2.0)
+            # Scheduling while draining is rejected without deadlocking.
+            with pytest.raises(RuntimeError, match="draining"):
+                observer.schedule(FileSystemEventHandler(), "/path/other")
+            release.set()
+            stop_thread.join(timeout=5.0)
+            observer.join(timeout=2.0)
+            assert observer.drain_completed is True
+            assert received == [f"/path/{idx}" for idx in range(4)]
+            assert observer.event_queue.unfinished_tasks == 0
+            assert not observer.emitters
+            assert not observer._watches  # noqa: SLF001
+            assert not observer._handlers  # noqa: SLF001
+        else:
+            release.set()
+            observer.stop()
+            observer.join(timeout=2.0)
+            assert observer.drain_completed is None
+        assert not observer.is_alive()
+    finally:
+        release.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=1.0)
+        observer.stop()
+        observer.join(timeout=2.0)
+
+
+@pytest.mark.parametrize("mode", ["timeout", "self_thread", "dispatcher_crash"])
+def test_stop_drain_failures(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """stop(drain=True) handles timeouts, handler self-stop, and dispatcher crashes without hanging."""
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class EdgeHandler(FileSystemEventHandler):
+        def on_modified(self, event: DirModifiedEvent | FileModifiedEvent) -> None:
+            if mode == "self_thread":
+                observer.stop(drain=True, drain_timeout=5.0)
+                entered.set()
+                return
+            entered.set()
+            release.wait(timeout=5.0)
+
+    class CrashingObserver(BaseObserver):
+        def dispatch_events(self, event_queue: EventQueue) -> None:
+            entered.set()
+            release.wait(timeout=5.0)
+            msg = "boom"
+            raise RuntimeError(msg)
+
+    observer_cls = CrashingObserver if mode == "dispatcher_crash" else BaseObserver
+    observer = observer_cls(_IdleEmitter, timeout=0.05)
+    watch = observer.schedule(EdgeHandler(), "/path")
+    emitter = next(iter(observer.emitters))
+    observer.event_queue.put((FileModifiedEvent("/path/a"), watch))
+    observer.start()
+    try:
+        assert entered.wait(timeout=2.0)
+        if mode == "timeout":
+            observer.stop(drain=True, drain_timeout=0.05)
+            release.set()
+        elif mode == "dispatcher_crash":
+            release.set()
+            observer.stop(drain=True, drain_timeout=5.0)
+        observer.join(timeout=2.0)
+        assert not observer.is_alive()
+        assert not emitter.is_alive()
+        assert observer.drain_completed is False
+    finally:
+        release.set()
+        observer.stop()
+        observer.join(timeout=2.0)
+
+
+@pytest.mark.parametrize("bad_timeout", [True, "1.0"])
+def test_stop_drain_timeout_type(bad_timeout: Any) -> None:
+    observer = BaseObserver(EventEmitter)
+    with pytest.raises(TypeError):
+        observer.stop(drain=True, drain_timeout=bad_timeout)
+
+
+def test_emitter_exception_and_exit_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Emitter records unhandled Exception and invokes observer._on_emitter_exit."""
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    exited = threading.Event()
+    recorded: list[tuple[EventEmitter, Exception | None]] = []
+    boom = RuntimeError("emitter failed")
+
+    class FailingEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            raise boom
+
+    class RecordingObserver(BaseObserver):
+        def _on_emitter_exit(self, emitter: EventEmitter, exc: Exception | None) -> None:
+            recorded.append((emitter, exc))
+            exited.set()
+
+    observer = RecordingObserver(FailingEmitter, timeout=0.05)
+    observer.schedule(FileSystemEventHandler(), "/path")
+    emitter = next(iter(observer.emitters))
+    observer.start()
+    try:
+        assert exited.wait(timeout=2.0)
+        emitter.join(timeout=2.0)
+        assert emitter.exception is boom
+        assert recorded == [(emitter, boom)]
+    finally:
+        observer.stop()
+        observer.join(timeout=2.0)
+
+
+def test_emitter_flush_default() -> None:
+    """Base EventEmitter.flush() safely does nothing by default."""
+    emitter = EventEmitter(EventQueue(), ObservedWatch("/path", recursive=False))
+    assert emitter.flush() is None
+
+
+@pytest.mark.parametrize(
+    ("exc", "winerror", "expected"),
+    [
+        pytest.param(OSError("network error"), 59, True, id="winerror-59"),
+        pytest.param(OSError("bad net resp"), 58, True, id="winerror-58"),
+        pytest.param(OSError("notify enum dir"), 1022, True, id="winerror-1022"),
+        pytest.param(OSError(5, "io error"), None, True, id="posix-eio"),
+        pytest.param(TimeoutError("timed out"), None, True, id="timeout"),
+        pytest.param(ConnectionResetError("reset"), None, True, id="connection-reset"),
+        pytest.param(OSError("not found"), 2, False, id="winerror-2"),
+        pytest.param(OSError("access denied"), 5, False, id="winerror-5"),
+        pytest.param(FileNotFoundError("gone"), None, False, id="file-not-found"),
+        pytest.param(PermissionError("denied"), None, False, id="permission-error"),
+        pytest.param(RuntimeError("bug"), None, False, id="runtime-error"),
+    ],
+)
+def test_is_recoverable_error(exc: Exception, winerror: int | None, *, expected: bool) -> None:
+    import errno
+
+    from watchdog.utils.errors import is_recoverable_error
+
+    if winerror is not None:
+        exc.winerror = winerror  # type: ignore[attr-defined]
+    elif isinstance(exc, OSError) and exc.errno == 5:
+        exc = OSError(errno.EIO, "io error")
+    assert is_recoverable_error(exc) is expected
+    assert is_recoverable_error(OSError(errno.ENOSPC, "watch limit")) is False
+    assert is_recoverable_error(OSError(errno.EMFILE, "fd limit")) is False
+
+
+def test_emitter_error_routing() -> None:
+    """Concurrent emitter failures route to on_exception on the dispatcher thread."""
+    from watchdog.utils.errors import ExceptionSource
+
+    net_err = OSError("network error")
+    net_err.winerror = 59  # type: ignore[attr-defined]
+    booms: dict[str, Exception] = {"/path-a": net_err, "/path-b": RuntimeError("fatal bug")}
+    gate = threading.Barrier(2)
+    received: dict[ObservedWatch, tuple[Any, ...]] = {}
+    all_done = threading.Event()
+
+    class FailingEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            gate.wait(timeout=2.0)
+            raise booms[str(self.watch.path)]
+
+    class ErrorHandler(FileSystemEventHandler):
+        def on_exception(
+            self,
+            event: FileSystemEvent | None,
+            exc: Exception,
+            *,
+            source: ExceptionSource = ExceptionSource.DISPATCH,
+            watch: ObservedWatch | None = None,
+            recoverable: bool = True,
+        ) -> None:
+            assert watch is not None
+            received[watch] = (event, exc, source, recoverable, threading.current_thread())
+            if len(received) == 2:
+                all_done.set()
+
+    observer = BaseObserver(FailingEmitter, timeout=0.05)
+    watch_a = observer.schedule(ErrorHandler(), "/path-a")
+    watch_b = observer.schedule(ErrorHandler(), "/path-b")
+    observer.start()
+    try:
+        assert all_done.wait(timeout=2.0)
+        assert received == {
+            watch_a: (None, net_err, ExceptionSource.EMITTER, True, observer),
+            watch_b: (None, booms["/path-b"], ExceptionSource.EMITTER, False, observer),
+        }
+        assert observer.exceptions == {watch_a: net_err, watch_b: booms["/path-b"]}
+        observer.unschedule(watch_a)
+        assert observer.exceptions == {watch_b: booms["/path-b"]}
+    finally:
+        observer.stop()
+        observer.join(timeout=2.0)
+
+
+def test_emitter_error_lifecycle(caplog: pytest.LogCaptureFixture) -> None:
+    """Hook/override failures, unschedule/stop races, post-exit fallback, and standalone reraise."""
+    from watchdog.utils.errors import ExceptionSource
+
+    boom = RuntimeError("emitter boom")
+    hook_called = threading.Event()
+    override_called = threading.Event()
+    unscheduled_called = False
+
+    class FailingEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            if str(self.watch.path) == "/stop":
+                if self.stopped_event.wait(timeout):
+                    raise boom
+                return
+            if str(self.watch.path) == "/unsched":
+                self.stopped_event.wait(timeout)
+                return
+            raise boom
+
+    class BrokenHandler(FileSystemEventHandler):
+        def on_exception(
+            self,
+            event: FileSystemEvent | None,
+            exc: Exception,
+            *,
+            source: ExceptionSource = ExceptionSource.DISPATCH,
+            watch: ObservedWatch | None = None,
+            recoverable: bool = True,
+        ) -> None:
+            nonlocal unscheduled_called
+            if watch is not None and str(watch.path) == "/unsched":
+                unscheduled_called = True
+                return
+            hook_called.set()
+            error = ValueError("hook failed")
+            raise error
+
+    class RaisingOverrideObserver(BaseObserver):
+        def on_emitter_error(self, watch: ObservedWatch, exc: Exception, *, recoverable: bool) -> None:
+            if str(watch.path) == "/override":
+                override_called.set()
+                error = RuntimeError("override failed")
+                raise error
+            super().on_emitter_error(watch, exc, recoverable=recoverable)
+
+    # Hook failure and on_emitter_error override failure keep dispatcher alive;
+    # unschedule-before-exit race never re-adds the watch to observer.exceptions.
+    observer = RaisingOverrideObserver(FailingEmitter, timeout=0.05)
+    observer.schedule(BrokenHandler(), "/fail")
+    observer.schedule(FileSystemEventHandler(), "/override")
+    observer.schedule(FileSystemEventHandler(), "/stop")
+    unsched_watch = observer.schedule(BrokenHandler(), "/unsched")
+    unsched_emitter = next(e for e in observer.emitters if e.watch == unsched_watch)
+    observer.start()
+    try:
+        assert hook_called.wait(timeout=2.0)
+        assert override_called.wait(timeout=2.0)
+        observer.unschedule(unsched_watch)
+        observer._on_emitter_exit(unsched_emitter, RuntimeError("late stale"))  # noqa: SLF001
+        assert unsched_watch not in observer.exceptions
+        assert observer.is_alive()
+    finally:
+        observer.stop()
+        observer.join(timeout=2.0)
+    assert not observer.is_alive()
+    assert not unscheduled_called
+
+    # Post-exit failure on a still-registered emitter records the error and logs instead of enqueueing.
+    late_boom = RuntimeError("post-exit")
+    late_watch = observer.schedule(FileSystemEventHandler(), "/late")
+    late_emitter = next(e for e in observer.emitters if e.watch == late_watch)
+    qsize_before = observer.event_queue.qsize()
+    with caplog.at_level("ERROR", logger="watchdog.observers.api"):
+        observer._on_emitter_exit(late_emitter, late_boom)  # noqa: SLF001
+    assert observer.exceptions[late_watch] is late_boom
+    assert observer.event_queue.qsize() == qsize_before
+    assert any("Unhandled emitter error" in rec.message for rec in caplog.records)
+
+    # Standalone emitter (no observer exit hook) still propagates Exception from run().
+    standalone = FailingEmitter(EventQueue(), ObservedWatch("/path", recursive=False), timeout=0.05)
+    with pytest.raises(RuntimeError, match="emitter boom"):
+        standalone.run()
+    assert standalone.exception is boom
+
+
+def test_emitter_exit_lock_order() -> None:
+    """Joining an exiting emitter during start(), schedule(), or unschedule() never deadlocks."""
+
+    class FailingStartEmitter(EventEmitter):
+        def start(self) -> None:
+            threading.Thread.start(self)
+            self.join(timeout=2.0)
+            error = RuntimeError("startup failed")
+            raise error
+
+        def run(self) -> None:
+            self._notify_exit(RuntimeError("startup failed"))
+
+    for already_running in (False, True):
+        obs = BaseObserver(FailingStartEmitter, timeout=0.05)
+        try:
+            if already_running:
+                obs.start()
+                with pytest.raises(RuntimeError, match="startup failed"):
+                    obs.schedule(FileSystemEventHandler(), "/fail")
+            else:
+                obs.schedule(FileSystemEventHandler(), "/fail")
+                with pytest.raises(RuntimeError, match="startup failed"):
+                    obs.start()
+            assert not obs.emitters
+            assert not obs.exceptions
+        finally:
+            obs.stop()
+            if obs.is_alive():
+                obs.join(timeout=2.0)
+
+    started = threading.Event()
+
+    class CrashOnStopEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            started.set()
+            if self.stopped_event.wait(timeout):
+                error = RuntimeError("crash on stop")
+                raise error
+
+    obs_unsched = BaseObserver(CrashOnStopEmitter, timeout=0.2)
+    watch = obs_unsched.schedule(FileSystemEventHandler(), "/crash")
+    obs_unsched.start()
+    try:
+        assert started.wait(timeout=2.0)
+        obs_unsched.unschedule(watch)
+        assert not obs_unsched.emitters
+        assert watch not in obs_unsched.exceptions
+    finally:
+        obs_unsched.stop()
+        obs_unsched.join(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("recorded_exc", "emitter_exc", "alive", "ident", "expected"),
+    [
+        pytest.param(None, None, False, None, "pending", id="pending"),
+        pytest.param(None, None, True, 123, "running", id="running"),
+        pytest.param(None, None, False, 123, "stopped", id="stopped"),
+        pytest.param(RuntimeError("x"), None, False, 123, "failed", id="failed-recorded"),
+        pytest.param(None, RuntimeError("y"), True, 123, "failed", id="failed-emitter-attr"),
+    ],
+)
+def test_classify_emitter_state(
+    recorded_exc: Exception | None,
+    emitter_exc: Exception | None,
+    *,
+    alive: bool,
+    ident: int | None,
+    expected: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from watchdog.utils.supervisor import EmitterState, classify_emitter_state
+
+    emitter = Mock(spec=EventEmitter)
+    emitter.exception = emitter_exc
+    emitter.is_alive.return_value = alive
+    emitter.ident = ident
+    assert classify_emitter_state(emitter, recorded_exc) is EmitterState(expected)
+
+
+def test_observer_health_and_states() -> None:
+    """BaseObserver.emitter_states and is_healthy() reflect live emitter states."""
+    from watchdog.utils.supervisor import EmitterState
+
+    clean_stop = threading.Event()
+    fail_now = threading.Event()
+    running_clean = threading.Event()
+    running_fail = threading.Event()
+    running_ok = threading.Event()
+
+    class ControllableEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            path = self.watch.path
+            if path == "/clean":
+                running_clean.set()
+                if clean_stop.wait(timeout):
+                    self.stop()
+            elif path == "/fail":
+                running_fail.set()
+                if fail_now.wait(timeout):
+                    error = RuntimeError("boom")
+                    raise error
+            else:
+                running_ok.set()
+                self.stopped_event.wait(timeout)
+
+    empty_obs = BaseObserver(ControllableEmitter, timeout=0.05)
+    assert empty_obs.emitter_states == {}
+    assert empty_obs.is_healthy() is False
+    empty_obs.start()
+    try:
+        assert empty_obs.is_healthy() is True
+    finally:
+        empty_obs.stop()
+        empty_obs.join(timeout=2.0)
+    assert empty_obs.is_healthy() is False
+
+    obs = BaseObserver(ControllableEmitter, timeout=0.05)
+    w_ok = obs.schedule(FileSystemEventHandler(), "/ok")
+    w_clean = obs.schedule(FileSystemEventHandler(), "/clean")
+    w_fail = obs.schedule(FileSystemEventHandler(), "/fail")
+
+    assert obs.emitter_states == {
+        w_ok: EmitterState.PENDING,
+        w_clean: EmitterState.PENDING,
+        w_fail: EmitterState.PENDING,
+    }
+    assert obs.is_healthy() is False
+
+    obs.start()
+    try:
+        assert running_ok.wait(timeout=2.0)
+        assert running_clean.wait(timeout=2.0)
+        assert running_fail.wait(timeout=2.0)
+        assert obs.emitter_states == {
+            w_ok: EmitterState.RUNNING,
+            w_clean: EmitterState.RUNNING,
+            w_fail: EmitterState.RUNNING,
+        }
+        assert obs.is_healthy() is True
+
+        # Clean emitter exit -> STOPPED (no exception recorded), observer unhealthy.
+        clean_stop.set()
+        e_clean = next(e for e in obs.emitters if e.watch == w_clean)
+        e_clean.join(timeout=2.0)
+        assert obs.emitter_states[w_clean] is EmitterState.STOPPED
+        assert w_clean not in obs.exceptions
+        assert obs.is_healthy() is False
+
+        # Unhandled emitter exception -> FAILED, observer unhealthy.
+        fail_now.set()
+        e_fail = next(e for e in obs.emitters if e.watch == w_fail)
+        e_fail.join(timeout=2.0)
+        assert obs.emitter_states[w_fail] is EmitterState.FAILED
+        assert w_fail in obs.exceptions
+        assert obs.is_healthy() is False
+
+        # Unscheduling the stopped and failed watches restores healthy state.
+        obs.unschedule(w_clean)
+        obs.unschedule(w_fail)
+        assert obs.emitter_states == {w_ok: EmitterState.RUNNING}
+        assert obs.is_healthy() is True
+    finally:
+        obs.stop()
+        obs.join(timeout=2.0)
+    assert obs.is_healthy() is False
+    assert obs.emitter_states == {}

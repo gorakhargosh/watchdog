@@ -45,6 +45,7 @@ from watchdog.utils.dirsnapshot import DirectorySnapshot, DirectorySnapshotDiff,
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEvent
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
@@ -187,8 +188,13 @@ class PollingObserver(BaseObserver):
     like a deletion.
     """
 
-    def __init__(self, *, timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT) -> None:
-        super().__init__(PollingEmitter, timeout=timeout)
+    def __init__(
+        self,
+        *,
+        timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
+    ) -> None:
+        super().__init__(PollingEmitter, timeout=timeout, restart_policy=restart_policy)
 
 
 class PollingObserverVFS(BaseObserver):
@@ -200,6 +206,7 @@ class PollingObserverVFS(BaseObserver):
         listdir: Callable[[str | None], Iterator[os.DirEntry]],
         *,
         polling_interval: Seconds = 1,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
     ) -> None:
         """:param stat: stat function. See ``os.stat`` for details.
         :param listdir: listdir function. See ``os.scandir`` for details.
@@ -207,4 +214,4 @@ class PollingObserverVFS(BaseObserver):
         :param polling_interval: interval between polling the file system.
         """
         emitter_cls = partial(PollingEmitter, stat=stat, listdir=listdir)
-        super().__init__(emitter_cls, timeout=polling_interval)  # type: ignore[arg-type]
+        super().__init__(emitter_cls, timeout=polling_interval, restart_policy=restart_policy)  # type: ignore[arg-type]

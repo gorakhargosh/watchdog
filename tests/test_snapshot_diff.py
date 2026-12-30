@@ -29,6 +29,28 @@ def wait():
         time.sleep(0.5)
 
 
+@pytest.mark.parametrize("renamed", [False, True])
+def test_detect_submicrosecond_mtime_change(tmp_path, renamed):
+    source = tmp_path / "source"
+    source.write_bytes(b"a")
+    timestamp = 1_700_000_000_000_000_000
+    os.utime(source, ns=(timestamp, timestamp))
+    before = source.stat()
+    ref = DirectorySnapshot(str(tmp_path))
+
+    target = source.rename(tmp_path / "target") if renamed else source
+    target.write_bytes(b"b")
+    os.utime(target, ns=(timestamp, timestamp + 100))
+    after = target.stat()
+    if before.st_mtime_ns == after.st_mtime_ns:
+        pytest.skip("filesystem does not preserve this submicrosecond timestamp change")
+    assert before.st_mtime == after.st_mtime
+
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(str(tmp_path)))
+    assert diff.files_modified == [str(source)]
+    assert diff.files_moved == ([(str(source), str(target))] if renamed else [])
+
+
 def test_pickle(p):
     """It should be possible to pickle a snapshot."""
     mkdir(p("dir1"))
@@ -176,18 +198,18 @@ def test_permission_error(p):
     mkdir(p("a", "b", "c"), parents=True)
 
     ref = DirectorySnapshot(p(""))
-    walk_orig = DirectorySnapshot.walk
+    walk_orig = DirectorySnapshot._walk  # noqa: SLF001
 
-    def walk(self, root):
+    def _walk(self, root, active):
         """Generate a permission error on folder "a/b"."""
         # Generate the permission error
         if root.startswith(p("a", "b")):
             raise OSError(errno.EACCES, os.strerror(errno.EACCES))
 
         # Mimic the original method
-        yield from walk_orig(self, root)
+        yield from walk_orig(self, root, active)
 
-    with patch.object(DirectorySnapshot, "walk", new=walk):
+    with patch.object(DirectorySnapshot, "_walk", new=_walk):
         # Should NOT raise an OSError (EACCES)
         new_snapshot = DirectorySnapshot(p(""))
 
@@ -323,6 +345,23 @@ def test_empty_snapshot(p, ignore_device, reverse):
     assert sorted(getattr(diff, f"dirs_{kind}")) == sorted([p(""), p("b"), p("b", "c")])
 
 
+def test_snapshot_diff_respects_overridden_paths(p):
+    hidden = p("hidden")
+
+    class FilteredSnapshot(DirectorySnapshot):
+        @property
+        def paths(self):
+            return super().paths - {hidden}
+
+    touch(hidden)
+    touch(p("visible"))
+    full = DirectorySnapshot(p(""))
+    filtered = FilteredSnapshot(p(""))
+
+    assert DirectorySnapshotDiff(full, filtered).files_deleted == [hidden]
+    assert DirectorySnapshotDiff(filtered, full).files_created == [hidden]
+
+
 def test_attrib_on_chmod(p):
     touch(p("a"))
     mkdir(p("dir1"))
@@ -379,6 +418,19 @@ def _fake_snapshot(root: str, entries: dict[str, tuple]) -> DirectorySnapshot:
     snapshot = DirectorySnapshot(root, recursive=False, stat=stats.__getitem__, listdir=fake_listdir)
     snapshot._birthtimes.update(birthtimes)  # noqa: SLF001
     return snapshot
+
+
+def test_modified_file_rotated_over_an_existing_file(p: Any) -> None:
+    ref = _fake_snapshot(p(""), {"log": (42, 10, 1, False), "log.1": (43, 11, 1, False)})
+    # Append to log, rotate it to log.1, then start a new log. Both names still exist.
+    snapshot = _fake_snapshot(p(""), {"log": (44, 0, 2, False), "log.1": (42, 12, 2, False)})
+
+    diff = DirectorySnapshotDiff(ref, snapshot)
+
+    assert diff.files_moved == [(p("log"), p("log.1"))]
+    assert diff.files_created == [p("log")]
+    assert diff.files_deleted == [p("log.1")]
+    assert diff.files_modified == [p("log")]
 
 
 @pytest.mark.parametrize(
@@ -606,5 +658,142 @@ def test_hard_link_rename_has_no_duplicate_create_or_delete(p, ignore_device, so
     diff = DirectorySnapshotDiff(ref, snapshot, ignore_device=ignore_device)
 
     assert diff.files_moved == [(p(source), p(destination))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_symlink_loop_is_not_retraversed(p):
+    # A symlink pointing at an ancestor must not replay the whole tree at
+    # every alias level (#1507).
+    mkdir(p("dir1"))
+    symlink(p(""), p("dir1", "loop"))
+    snapshot = DirectorySnapshot(p(""))
+    assert set(snapshot.paths) == {p(""), p("dir1"), p("dir1", "loop")}
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_symlink_loop_reports_modification_once(p):
+    # Before the fix one real modification was reported once per alias level
+    # of a symlink loop, each time with a bogus alias path (#1507).
+    mkdir(p("dir1"))
+    symlink(p(""), p("dir1", "loop"))
+    touch(p("a"))
+    ref = DirectorySnapshot(p(""))
+    wait()
+    touch(p("a"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert diff.files_modified == [p("a")]
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_symlink_to_sibling_directory_is_walked_once_per_path(p):
+    # A directory reachable both directly and through a sibling symlink is
+    # walked once per path, whatever order scandir yields: both spellings
+    # are in every snapshot, so a poll-to-poll diff never reports moves
+    # between them (#1509 review).
+    mkdir(p("dir1"))
+    mkdir(p("dir2"))
+    touch(p("dir2", "a"))
+    symlink(p("dir2"), p("dir1", "link"), target_is_directory=True)
+    snapshot = DirectorySnapshot(p(""))
+    assert p("dir2", "a") in snapshot.paths
+    assert p("dir1", "link", "a") in snapshot.paths
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_walk_subclass_overriding_is_called(p):
+    # walk() keeps its one-argument signature: a subclass overriding it is
+    # called as before (#1509 review).
+    calls = []
+
+    class Subclassed(DirectorySnapshot):
+        def walk(self, root):
+            calls.append(root)
+            yield from super().walk(root)
+
+    mkdir(p("a"))
+    Subclassed(p(""))
+    assert calls == [p("")]
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_zero_inode_directories_are_all_walked(p):
+    # Filesystems that report no inode (some VFS, FAT and network mounts)
+    # gave every directory the same (0, st_dev) identity, so the walk
+    # skipped every directory after the first (#1509 review).
+    root = p("")
+    mode_dir = stat.S_IFDIR | 0o755
+    stats = {
+        root: os.stat_result((mode_dir, 1, 1, 1, 0, 0, 0, 0, 0, 0)),
+        p("a"): os.stat_result((mode_dir, 0, 1, 1, 0, 0, 0, 1000, 1000, 1000)),
+        p("b"): os.stat_result((mode_dir, 0, 1, 1, 0, 0, 0, 1000, 1000, 1000)),
+    }
+
+    def fake_listdir(path):
+        return [_FakeDirEntry(name) for name in ("a", "b")] if path == root else []
+
+    with patch("watchdog.utils.dirsnapshot.platform.is_windows", return_value=True):
+        snapshot = DirectorySnapshot(root, recursive=True, stat=stats.__getitem__, listdir=fake_listdir)
+    assert {p("a"), p("b")} <= set(snapshot.paths)
+
+
+@pytest.mark.parametrize("ignore_device", [False, True])
+def test_hard_links_renamed_together_are_paired_one_to_one(p, ignore_device):
+    # Each renamed hard link must be reported by exactly one move, even though
+    # all of them share the same inode.
+    touch(p("a"))
+    try:
+        os.link(p("a"), p("b"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    def listdir(path):
+        with os.scandir(path) as entries:
+            yield from sorted(entries, key=lambda entry: entry.name)
+
+    ref = DirectorySnapshot(p(""), listdir=listdir)
+    mv(p("a"), p("c"))
+    mv(p("b"), p("d"))
+    snapshot = DirectorySnapshot(p(""), listdir=listdir)
+    diff = DirectorySnapshotDiff(ref, snapshot, ignore_device=ignore_device)
+
+    assert sorted(diff.files_moved) == [(p("a"), p("c")), (p("b"), p("d"))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []
+
+
+@pytest.mark.parametrize("ignore_device", [False, True])
+def test_hard_links_in_renamed_directory_are_moved_once(p, ignore_device):
+    mkdir(p("dir1"))
+    touch(p("dir1", "a"))
+    try:
+        os.link(p("dir1", "a"), p("dir1", "b"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    ref = DirectorySnapshot(p(""))
+    mv(p("dir1"), p("dir2"))
+    snapshot = DirectorySnapshot(p(""))
+    diff = DirectorySnapshotDiff(ref, snapshot, ignore_device=ignore_device)
+
+    assert diff.dirs_moved == [(p("dir1"), p("dir2"))]
+    assert sorted(diff.files_moved) == [(p("dir1", "a"), p("dir2", "a")), (p("dir1", "b"), p("dir2", "b"))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []
+
+
+def test_renaming_one_hard_link_keeps_the_other(p):
+    touch(p("a"))
+    try:
+        os.link(p("a"), p("b"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    ref = DirectorySnapshot(p(""))
+    mv(p("b"), p("c"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+
+    assert diff.files_moved == [(p("b"), p("c"))]
     assert diff.files_deleted == []
     assert diff.files_created == []

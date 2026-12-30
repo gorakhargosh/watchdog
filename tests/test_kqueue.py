@@ -106,6 +106,30 @@ def test_idle_start_stop(make_emitter):
     assert event_queue.empty()
 
 
+def test_kqueue_flush(tmp_path, make_emitter):
+    """KqueueEmitter.flush() synchronously queues ready kevents and is safe after stop."""
+    emitter, event_queue = make_emitter()
+    emitter.start()
+    try:
+        target = tmp_path / "flushed.txt"
+        target.write_text("hello")
+        emitter.flush()
+        queued = []
+        while True:
+            try:
+                ev, _ = event_queue.get_nowait()
+            except Empty:
+                break
+            event_queue.task_done()
+            queued.append(ev)
+        assert FileCreatedEvent(str(target)) in queued
+    finally:
+        emitter.stop()
+        emitter.join(5)
+    # Does nothing after stop.
+    emitter.flush()
+
+
 @pytest.mark.parametrize("is_directory", [False, True])
 def test_create_then_modify(tmp_path, make_emitter, is_directory):
     emitter, _ = make_emitter()
@@ -360,3 +384,38 @@ def test_changes_before_start_are_reported(tmpdir, change):
         emitter.join(5)
 
     assert expected in events
+
+
+def test_coalesced_write_and_delete_emits_both_and_unregisters(tmp_path, make_emitter):
+    """macOS kqueue coalesces write+unlink into one kevent; both must emit and clean up the fd."""
+    path = tmp_path / "temp.txt"
+    path.write_text("first")
+    emitter, _ = make_emitter()
+    with path.open("a") as stream:
+        stream.write("second")
+    path.unlink()
+
+    events = collect_events(emitter, FileModifiedEvent(str(path)), FileDeletedEvent(str(path)))
+    assert events.index(FileModifiedEvent(str(path))) < events.index(FileDeletedEvent(str(path)))
+    assert str(path) not in emitter._descriptors  # noqa: SLF001
+
+
+def test_coalesced_attrib_write_and_delete_flags(tmp_path, make_emitter):
+    """A single kevent carrying ATTRIB | WRITE | DELETE must yield all three events."""
+    path = tmp_path / "all_flags.txt"
+    path.write_text("hello")
+    emitter, _ = make_emitter()
+    descriptor = emitter._descriptors.get(str(path))  # noqa: SLF001
+    assert descriptor is not None
+    kev = select.kevent(
+        descriptor.fd,
+        filter=select.KQ_FILTER_VNODE,
+        fflags=select.KQ_NOTE_ATTRIB | select.KQ_NOTE_WRITE | select.KQ_NOTE_DELETE,
+    )
+    ref_snapshot = emitter._snapshot  # noqa: SLF001
+    events = list(emitter._gen_kqueue_events(kev, ref_snapshot, ref_snapshot))  # noqa: SLF001
+    assert events == [
+        FileAttribEvent(str(path)),
+        FileModifiedEvent(str(path)),
+        FileDeletedEvent(str(path)),
+    ]

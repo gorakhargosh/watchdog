@@ -22,6 +22,7 @@ from watchdog.events import (
     DirDeletedEvent,
     DirModifiedEvent,
     DirMovedEvent,
+    EventsLostEvent,
     FileAttribEvent,
     FileCreatedEvent,
     FileDeletedEvent,
@@ -34,8 +35,10 @@ from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIM
 from watchdog.utils.dirsnapshot import DirectorySnapshot
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
@@ -47,6 +50,13 @@ logger = logging.getLogger("fsevents")
 #: coalescing any further events in that window into the same batch. This has
 #: been the value baked into the stream since it was first created.
 DEFAULT_FSEVENTS_LATENCY: Seconds = 0.01
+
+_EVENTS_LOST_FLAGS: tuple[tuple[str, str], ...] = (
+    ("must_scan_subdirs", "must_scan_subdirs"),
+    ("is_user_dropped", "user_dropped"),
+    ("is_kernel_dropped", "kernel_dropped"),
+    ("is_event_ids_wrapped", "event_ids_wrapped"),
+)
 
 
 class FSEventsEmitter(EventEmitter):
@@ -111,8 +121,9 @@ class FSEventsEmitter(EventEmitter):
 
     def queue_event(self, event: FileSystemEvent) -> None:
         # fsevents defaults to be recursive, so if the watch was meant to be non-recursive then we need to drop
-        # all the events here which do not have a src_path / dest_path that matches the watched path
-        if self._watch.is_recursive or not self._is_recursive_event(event):
+        # all the events here which do not have a src_path / dest_path that matches the watched path.
+        # EventsLostEvent is a watch-level signal and must bypass recursion filtering.
+        if isinstance(event, EventsLostEvent) or self._watch.is_recursive or not self._is_recursive_event(event):
             logger.debug("queue_event %s", event)
             EventEmitter.queue_event(self, event)
         else:
@@ -121,6 +132,14 @@ class FSEventsEmitter(EventEmitter):
     def _is_recursive_event(self, event: FileSystemEvent) -> bool:
         src_path = event.src_path if event.is_directory else os.path.dirname(event.src_path)
         if src_path == self._absolute_watch_path:
+            return False
+
+        # Entry creation, deletion and moves affect the parent directory.
+        # Directory modifications instead describe the contents of that directory.
+        if (
+            isinstance(event, DirCreatedEvent | DirDeletedEvent | DirMovedEvent)
+            and os.path.dirname(event.src_path) == self._absolute_watch_path
+        ):
             return False
 
         if isinstance(event, FileMovedEvent | DirMovedEvent):
@@ -186,6 +205,15 @@ class FSEventsEmitter(EventEmitter):
         """Returns True if the event indicates a change in metadata."""
         return event.is_inode_meta_mod or event.is_xattr_mod or event.is_owner_change
 
+    @staticmethod
+    def _events_lost_flags(event: _fsevents.NativeEvent) -> tuple[str, ...]:
+        """Return diagnostic flag names when FSEvents signals dropped events or a required rescan."""
+        if not (
+            event.must_scan_subdirs or event.is_user_dropped or event.is_kernel_dropped or event.is_event_ids_wrapped
+        ):
+            return ()
+        return tuple(label for attr, label in _EVENTS_LOST_FLAGS if getattr(event, attr))
+
     def queue_events(self, timeout: Seconds, events: list[_fsevents.NativeEvent]) -> None:  # type: ignore[override]
         if logger.getEffectiveLevel() <= logging.DEBUG:
             for event in events:
@@ -196,8 +224,22 @@ class FSEventsEmitter(EventEmitter):
             # Event history is no longer needed, let's free some memory.
             self._starting_state = None
 
+        events_lost_emitted = False
         while events:
             event = events.pop(0)
+
+            lost_flags = self._events_lost_flags(event)
+            if lost_flags:
+                logger.warning(
+                    "FSEvents reported dropped/rescan flags (%s) while watching %s",
+                    ", ".join(lost_flags),
+                    self.watch.path,
+                )
+                if not events_lost_emitted:
+                    lost_path = self._encode_path(self.watch.resolved_path if self.watch.is_file else self.watch.path)
+                    self.queue_event(EventsLostEvent(lost_path, is_directory=not self.watch.is_file))
+                    events_lost_emitted = True
+                continue
 
             src_path = self._encode_path(event.path)
             src_dirname = os.path.dirname(src_path)
@@ -336,6 +378,13 @@ class FSEventsEmitter(EventEmitter):
         except Exception:
             logger.exception("Unhandled exception in fsevents callback")
 
+    def flush(self) -> None:
+        """Flush buffered FSEvents without waiting for the stream latency window."""
+        # Skip flushing from the run-loop thread itself to avoid re-entering the callback.
+        if threading.current_thread() is self:
+            return
+        self._stream.flush()
+
     def start(self) -> None:
         super().start()
         self._stream_started.wait()
@@ -347,22 +396,32 @@ class FSEventsEmitter(EventEmitter):
 
     def run(self) -> None:
         self._start_time = time.monotonic()
+        exit_error: Exception | None = None
+        is_startup_failure = False
         try:
             self._stream.run(self.events_callback, self._stream_started.set)
         except BaseException as error:
             if not self._stream_started.is_set():
+                # Startup failures are raised synchronously by start(); do not also
+                # route them as asynchronous post-start exits through _notify_exit().
+                is_startup_failure = True
                 self._startup_error = error
+                if isinstance(error, Exception):
+                    self._exception = error
             elif isinstance(error, Exception):
+                exit_error = error
+                self._exception = error
                 logger.exception("Unhandled exception in FSEventsEmitter")
             else:
                 raise
         finally:
             self._stream_started.set()
+            if not is_startup_failure:
+                self._notify_exit(exit_error)
 
     def on_thread_start(self) -> None:
         if self.suppress_history:
-            watch_path = os.fsdecode(self.watch.path) if isinstance(self.watch.path, bytes) else self.watch.path
-            self._starting_state = DirectorySnapshot(watch_path)
+            self._starting_state = DirectorySnapshot(os.fsdecode(self._absolute_watch_path))
 
     def _encode_path(self, path: bytes | str) -> bytes | str:
         """Encode path only if bytes were passed to this emitter."""
@@ -385,8 +444,9 @@ class FSEventsObserver(BaseObserver):
         *,
         timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
         latency: Seconds = DEFAULT_FSEVENTS_LATENCY,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
     ) -> None:
-        super().__init__(FSEventsEmitter, timeout=timeout, latency=latency)
+        super().__init__(FSEventsEmitter, timeout=timeout, latency=latency, restart_policy=restart_policy)
 
     def schedule(
         self,
@@ -395,7 +455,7 @@ class FSEventsObserver(BaseObserver):
         *,
         recursive: bool = False,
         follow_symlink: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
     ) -> ObservedWatch:
         # Fix for issue #26: Trace/BPT error when given a unicode path
         # string. https://github.com/gorakhargosh/watchdog/issues#issue/26

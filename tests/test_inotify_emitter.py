@@ -4,6 +4,7 @@ import errno
 import logging
 import os
 import re
+import threading
 import time
 from queue import Empty, Queue
 from threading import Event
@@ -20,10 +21,12 @@ if not platform.is_linux():
     pytest.skip("GNU/Linux only.", allow_module_level=True)
 
 from watchdog.events import (
+    DirAttribEvent,
     DirCreatedEvent,
     DirDeletedEvent,
     DirModifiedEvent,
     DirMovedEvent,
+    FileAttribEvent,
     FileCreatedEvent,
     FileDeletedEvent,
     FileModifiedEvent,
@@ -35,6 +38,7 @@ from watchdog.observers.api import ObservedWatch
 from watchdog.observers.inotify import InotifyEmitter, InotifyObserver, InotifyWatchGroup
 from watchdog.observers.inotify_c import (
     WATCHDOG_ALL_EVENTS,
+    CallbackId,
     InotifyConstants,
     InotifyEvent,
     InotifyFD,
@@ -127,6 +131,26 @@ def test_observer_delivers_created_events(tmp_path, generate_full_events):
             observer.join(timeout=5)
         assert not observer.is_alive()
         assert not observer._inotify_fd.is_alive()  # noqa: SLF001
+
+
+def test_recursive_watch_of_current_directory(tmp_path, monkeypatch):
+    events = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_created(self, event):
+            events.put(event)
+
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path)
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), ".", recursive=True)
+        observer.start()
+        (tmp_path / "sub" / "marker").touch()
+        assert events.get(timeout=5) == FileCreatedEvent(os.path.join(".", "sub", "marker"))
+    finally:
+        observer.stop()
+        observer.join(timeout=5)
 
 
 @pytest.mark.parametrize("recursive", [True, False])
@@ -227,6 +251,36 @@ def test_recursive_watch_ignores_subdirectory_errors(tmp_path, monkeypatch, erro
         if observer.is_alive():
             observer.join(timeout=5)
         assert not observer.is_alive()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+def test_unreadable_root_and_subdirectories(tmp_path, recwarn):
+    sub1, sub2, ok_dir = tmp_path / "sub1", tmp_path / "sub2", tmp_path / "ok"
+    for path, mode in ((sub1, 0o000), (sub2, 0o000), (ok_dir, 0o700)):
+        path.mkdir(mode=mode)
+    events, handler = Queue(), FileSystemEventHandler()
+    handler.on_created = events.put
+    observer = InotifyObserver()
+    try:
+        observer.schedule(handler, sub1)
+        with pytest.raises(PermissionError):
+            observer.start()
+        assert not observer.emitters
+        assert not observer._inotify_fd._watch_for_wd  # noqa: SLF001
+        observer.schedule(handler, tmp_path, recursive=True, event_filter=[FileCreatedEvent])
+        observer.start()
+        emitter = next(iter(observer.emitters))
+        assert -1 not in observer._inotify_fd._watch_for_wd  # noqa: SLF001
+        assert -1 not in emitter._inotify._tree.nodes_by_wd  # noqa: SLF001
+        assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+        (marker := ok_dir / "marker").touch()
+        assert events.get(timeout=5) == FileCreatedEvent(str(marker))
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        sub1.chmod(0o700)
+        sub2.chmod(0o700)
 
 
 @pytest.mark.parametrize("error", [errno.ENOSPC, errno.EMFILE])
@@ -754,6 +808,224 @@ def test_recursive_filter_move_mask(event_filter: list[type[FileSystemEvent]]) -
     assert mask & InotifyConstants.IN_MOVE
 
 
+def test_add_callback_merges_masks_of_shared_watch(tmp_path) -> None:
+    class DummyCallback:
+        def on_event(self, event) -> None:
+            pass
+
+        def on_watch_deleted(self, wd) -> None:
+            pass
+
+        def on_queue_overflow(self) -> None:
+            pass
+
+        def on_events_lost(self) -> None:
+            pass
+
+        def on_error(self, error: Exception) -> None:
+            pass
+
+    inotify_fd = InotifyFD()
+    try:
+        path = os.fsencode(tmp_path)
+        narrow = Mask(InotifyConstants.IN_ATTRIB | InotifyConstants.IN_DONT_FOLLOW)
+        wide = WATCHDOG_ALL_EVENTS
+        wd_wide = inotify_fd.add_callback(path, wide, DummyCallback(), CallbackId(1))
+        wd_narrow = inotify_fd.add_callback(path, narrow, DummyCallback(), CallbackId(2))
+        assert wd_narrow == wd_wide
+        watch = inotify_fd._watch_for_wd[wd_wide]  # noqa: SLF001
+        assert watch.mask == Mask(wide | narrow)
+    finally:
+        inotify_fd.stop()
+        if inotify_fd.is_alive():
+            inotify_fd.join(timeout=5)
+        assert not inotify_fd.is_alive()
+
+
+def test_scheduling_same_path_with_different_filters_keeps_first_watch_events(tmp_path) -> None:
+    events_all: Queue = Queue()
+    events_modified: Queue = Queue()
+
+    class HandlerAll(FileSystemEventHandler):
+        def on_any_event(self, event):
+            events_all.put(event)
+
+    class HandlerModified(FileSystemEventHandler):
+        def on_any_event(self, event):
+            events_modified.put(event)
+
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    file_a = watched / "a.txt"
+    file_a.touch()
+
+    observer = InotifyObserver()
+    try:
+        observer.schedule(HandlerAll(), watched, recursive=False)
+        observer.start()
+        observer.schedule(HandlerModified(), watched, recursive=False, event_filter=[FileModifiedEvent])
+
+        file_b = watched / "b.txt"
+        file_b.touch()
+        file_b.unlink()
+        with file_a.open("a") as fh:
+            fh.write("x")
+
+        deadline = time.monotonic() + 5
+        events_collected_all = set()
+        while time.monotonic() < deadline:
+            try:
+                events_collected_all.add(events_all.get(timeout=0.2))
+            except Empty:
+                if {FileCreatedEvent(str(file_b)), FileDeletedEvent(str(file_b))} <= events_collected_all:
+                    break
+        assert FileCreatedEvent(str(file_b)) in events_collected_all
+        assert FileDeletedEvent(str(file_b)) in events_collected_all
+        assert FileModifiedEvent(str(file_a)) in events_collected_all
+
+        deadline = time.monotonic() + 5
+        events_collected_modified = set()
+        while time.monotonic() < deadline:
+            try:
+                events_collected_modified.add(events_modified.get(timeout=0.2))
+            except Empty:
+                if FileModifiedEvent(str(file_a)) in events_collected_modified:
+                    break
+        assert events_collected_modified == {FileModifiedEvent(str(file_a))}
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        assert not observer.is_alive()
+
+
+@pytest.mark.parametrize(
+    "event_filter",
+    [
+        [FileAttribEvent],
+        [DirAttribEvent],
+        [FileAttribEvent, DirAttribEvent],
+    ],
+)
+def test_filter_attrib_mask(event_filter: list[type[FileSystemEvent]]) -> None:
+    watch = ObservedWatch("/tmp/dummy", recursive=False)
+    emitter = InotifyEmitter(
+        Queue(),  # type: ignore[arg-type]
+        watch,
+        event_filter=event_filter,
+        inotify_fd=object(),  # type: ignore[arg-type]
+    )
+    mask = emitter.get_event_mask_from_filter()
+    assert mask & InotifyConstants.IN_ATTRIB
+
+
+def test_filter_dir_modified_includes_delete_mask() -> None:
+    watch = ObservedWatch("/tmp/dummy", recursive=False)
+    emitter = InotifyEmitter(
+        Queue(),  # type: ignore[arg-type]
+        watch,
+        event_filter=[DirModifiedEvent],
+        inotify_fd=object(),  # type: ignore[arg-type]
+    )
+    mask = emitter.get_event_mask_from_filter()
+    assert mask & InotifyConstants.IN_DELETE
+
+
+def test_observer_emits_attrib_events_with_attrib_filter(tmp_path) -> None:
+    events = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event):
+            events.put(event)
+
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    path = watched / "f.txt"
+    path.touch()
+
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), watched, recursive=False, event_filter=[FileAttribEvent])
+        observer.start()
+
+        os.chmod(path, 0o700)
+        event = events.get(timeout=5)
+        assert isinstance(event, FileAttribEvent)
+        assert event.src_path == str(path)
+        with pytest.raises(Empty):
+            events.get(timeout=0.2)
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        assert not observer.is_alive()
+
+
+def test_observer_emits_dir_modified_on_delete_with_dir_modified_filter(tmp_path) -> None:
+    events = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event):
+            events.put(event)
+
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    victim = watched / "victim.txt"
+    victim.touch()
+
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), watched, recursive=False, event_filter=[DirModifiedEvent])
+        observer.start()
+
+        victim.unlink()
+        event = events.get(timeout=5)
+        assert event == DirModifiedEvent(str(watched))
+        with pytest.raises(Empty):
+            events.get(timeout=0.2)
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        assert not observer.is_alive()
+
+
+@pytest.mark.parametrize("event_type", [FileDeletedEvent, DirDeletedEvent])
+def test_deletion_filter_reports_moves_out_of_watch(
+    tmp_path: Path, event_type: type[FileDeletedEvent | DirDeletedEvent]
+) -> None:
+    events: Queue[FileSystemEvent] = Queue()
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event: FileSystemEvent) -> None:
+            events.put(event)
+
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    original = watched / "original"
+    renamed = watched / "renamed"
+    if event_type is DirDeletedEvent:
+        original.mkdir()
+    else:
+        original.touch()
+
+    observer = InotifyObserver()
+    try:
+        observer.schedule(Handler(), watched, recursive=False, event_filter=[event_type])
+        observer.start()
+
+        original.rename(renamed)
+        renamed.rename(tmp_path / "outside")
+
+        # The rename inside the watch must not be reported as a deletion.
+        assert events.get(timeout=5) == event_type(str(renamed))
+    finally:
+        observer.stop()
+        if observer.is_alive():
+            observer.join(timeout=5)
+        assert not observer.is_alive()
+
+
 def test_move_watches_replace_dest(p: P) -> None:
     mkdir(p("watched"))
     mkdir(p("watched", "dir_a"))
@@ -893,6 +1165,134 @@ def test_paired_move_preserved_when_source_dir_moved_out(
         assert any(isinstance(e, DirDeletedEvent) and e.src_path == p("watched", "dir_a") for e in events)
     finally:
         emitter.on_thread_stop()
+        inotify_fd.stop()
+        inotify_fd.join(timeout=5)
+        assert not inotify_fd.is_alive()
+
+
+@pytest.mark.parametrize("use_full_emitter", [False, True])
+def test_flush(p: P, start_watching: StartWatching, event_queue: TestEventQueue, *, use_full_emitter: bool) -> None:
+    emitter = start_watching(path=p(""), use_full_emitter=use_full_emitter)
+    mkfile(p("flushed.txt"))
+    emitter.flush()
+    events = _drain_event_queue(event_queue)
+    assert any(isinstance(e, FileCreatedEvent) and e.src_path == p("flushed.txt") for e in events)
+    emitter.stop()
+    emitter.join(timeout=5)
+    emitter.flush()
+
+
+def test_flush_with_stop(p: P, start_watching: StartWatching) -> None:
+    emitter = start_watching(path=p(""))
+    barrier = threading.Barrier(4)
+    errors: list[BaseException] = []
+
+    def _run_flush() -> None:
+        try:
+            barrier.wait(timeout=5)
+            emitter.flush()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run_flush) for _ in range(3)]
+    for t in threads:
+        t.start()
+    barrier.wait(timeout=5)
+    emitter.stop()
+    emitter.join(timeout=5)
+    for t in threads:
+        t.join(timeout=5)
+        assert not t.is_alive()
+    assert errors == []
+
+
+def test_flush_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Waiters in InotifyFD.flush() must wake if _read_event_buffer raises after drain()."""
+    inotify_fd = InotifyFD()
+    orig_read = inotify_fd._read_event_buffer  # noqa: SLF001
+    read_error_triggered = Event()
+
+    def _failing_read(size: int, timeout_ms: int | None = None) -> bytes:
+        if timeout_ms == 0:
+            read_error_triggered.set()
+            error = "simulated read error"
+            raise OSError(error)
+        return orig_read(size, timeout_ms=timeout_ms)
+
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    monkeypatch.setattr(inotify_fd, "_read_event_buffer", _failing_read)
+    inotify_fd.start()
+    flush_done = Event()
+
+    def _run_flush() -> None:
+        inotify_fd.flush()
+        flush_done.set()
+
+    t = threading.Thread(target=_run_flush)
+    t.start()
+    try:
+        assert flush_done.wait(timeout=5)
+        assert read_error_triggered.is_set()
+        t.join(timeout=5)
+        assert not t.is_alive()
+    finally:
+        inotify_fd.stop()
+        inotify_fd.join(timeout=5)
+        assert not inotify_fd.is_alive()
+
+
+@pytest.mark.parametrize("failure_mode", ["reader", "dispatcher"])
+def test_inotify_fd_fatal_error_reaches_observer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
+    """Fatal InotifyFD reader/dispatcher errors fail registered emitters and reach on_exception()."""
+    inotify_fd = InotifyFD()
+    boom = OSError("simulated inotify failure")
+    reported: list[tuple[Exception, bool]] = []
+    called = Event()
+    ready = Event()
+
+    class Handler(FileSystemEventHandler):
+        def on_exception(self, _event: object, exc: Exception, *, recoverable: bool, **_kwargs: object) -> None:
+            reported.append((exc, recoverable))
+            called.set()
+
+    def _fail_read(_size: int, timeout_ms: int | None = None) -> bytes:
+        ready.wait(timeout=5)
+        raise boom
+
+    def _fail_dispatch(_event: InotifyEvent) -> None:
+        raise boom
+
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    if failure_mode == "reader":
+        monkeypatch.setattr(inotify_fd, "_read_event_buffer", _fail_read)
+    else:
+        monkeypatch.setattr(inotify_fd, "handle_event", _fail_dispatch)
+
+    inotify_fd.start()
+    watch = ObservedWatch(str(tmp_path), recursive=False)
+    observer = InotifyObserver(timeout=0.1)
+    emitter = InotifyEmitter(observer.event_queue, watch, timeout=0.1, inotify_fd=inotify_fd)
+    observer._add_emitter(emitter)  # noqa: SLF001
+    observer._add_handler_for_watch(Handler(), watch)  # noqa: SLF001
+    observer._watches.add(watch)  # noqa: SLF001
+    observer.start()
+    try:
+        ready.set()
+        if failure_mode == "dispatcher":
+            (tmp_path / "trigger.txt").write_text("x")
+        assert called.wait(timeout=5)
+        emitter.join(timeout=5)
+        assert not emitter.is_alive()
+        assert observer.exceptions == {watch: boom}
+        assert reported == [(boom, False)]
+    finally:
+        ready.set()
+        observer.stop()
+        observer.join(timeout=5)
         inotify_fd.stop()
         inotify_fd.join(timeout=5)
         assert not inotify_fd.is_alive()

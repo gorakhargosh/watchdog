@@ -80,6 +80,7 @@ from watchdog.events import (
     FileDeletedEvent,
     FileModifiedEvent,
     FileMovedEvent,
+    _select_event_type,
     generate_sub_moved_events,
 )
 from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIMEOUT, BaseObserver, EventEmitter
@@ -89,6 +90,7 @@ from watchdog.utils.dirsnapshot import DirectorySnapshot, EmptyDirectorySnapshot
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEvent
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
@@ -412,6 +414,7 @@ class KqueueEmitter(EventEmitter):
 
         self._kq = select.kqueue()
         self._lock = threading.RLock()
+        self._flush_gate = threading.Lock()
 
         # A collection of KeventDescriptor.
         self._descriptors = KeventDescriptorSet()
@@ -524,26 +527,25 @@ class KqueueEmitter(EventEmitter):
                 new_snapshot,
                 is_directory=descriptor.is_directory,
             )
-        elif is_attrib_modified(kev):
-            if descriptor.is_directory:
-                yield DirAttribEvent(src_path)
-            else:
-                yield FileAttribEvent(src_path)
-        elif is_modified(kev):
-            if descriptor.is_directory:
-                if self.watch.is_recursive or self.watch.path == src_path:
-                    # When a directory is modified, it may be due to
-                    # sub-file/directory renames or new file/directory
-                    # creation. We determine all this by comparing
-                    # snapshots later.
-                    yield DirModifiedEvent(src_path)
-            else:
-                yield FileModifiedEvent(src_path)
-        elif is_deleted(kev):
-            if descriptor.is_directory:
-                yield DirDeletedEvent(src_path)
-            else:
-                yield FileDeletedEvent(src_path)
+        else:
+            # Kqueue coalesces multiple vnode flags into a single kevent
+            # (e.g. write + unlink -> KQ_NOTE_WRITE | KQ_NOTE_DELETE), so
+            # each non-rename flag must be handled independently.
+            if is_attrib_modified(kev):
+                cls = _select_event_type(DirAttribEvent, FileAttribEvent, is_directory=descriptor.is_directory)
+                yield cls(src_path)
+            if is_modified(kev) and (
+                not descriptor.is_directory or self.watch.is_recursive or self.watch.path == src_path
+            ):
+                # When a directory is modified, it may be due to
+                # sub-file/directory renames or new file/directory
+                # creation. We determine all this by comparing
+                # snapshots later.
+                cls = _select_event_type(DirModifiedEvent, FileModifiedEvent, is_directory=descriptor.is_directory)
+                yield cls(src_path)
+            if is_deleted(kev):
+                cls = _select_event_type(DirDeletedEvent, FileDeletedEvent, is_directory=descriptor.is_directory)
+                yield cls(src_path)
 
     def _parent_dir_modified(self, src_path: bytes | str) -> DirModifiedEvent:
         """Helper to generate a DirModifiedEvent on the parent of src_path."""
@@ -624,7 +626,14 @@ class KqueueEmitter(EventEmitter):
         :type timeout:
             ``Seconds``
         """
+        if timeout:
+            # Give pending flush() callers an opportunity to acquire the lock
+            # before starting another polling cycle.
+            with self._flush_gate:
+                pass
         with self._lock:
+            if not self.should_keep_running() or self._kq.closed:
+                return
             try:
                 event_list = self._read_events(timeout)
                 # TODO: investigate why order appears to be reversed
@@ -701,6 +710,19 @@ class KqueueEmitter(EventEmitter):
         queue_once(DirDeletedEvent(self.watch.path))
         self.stop()
 
+    def flush(self) -> None:
+        """Poll kqueue with a zero timeout to queue any already-ready kernel events.
+
+        Acquires ``self._lock`` via :meth:`queue_events`, so it may wait for an
+        in-progress polling cycle to finish before executing its zero-timeout poll.
+        """
+        # Skip if called from the emitter thread itself; running/closed state is
+        # re-checked atomically under self._lock inside queue_events().
+        if threading.current_thread() is self or not self.should_keep_running():
+            return
+        with self._flush_gate:
+            self.queue_events(0)
+
     def on_thread_stop(self) -> None:
         # Clean up.
         with self._lock:
@@ -713,5 +735,10 @@ class KqueueObserver(BaseObserver):
     calls to event handlers.
     """
 
-    def __init__(self, *, timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT) -> None:
-        super().__init__(KqueueEmitter, timeout=timeout)
+    def __init__(
+        self,
+        *,
+        timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
+    ) -> None:
+        super().__init__(KqueueEmitter, timeout=timeout, restart_policy=restart_policy)
