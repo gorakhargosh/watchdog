@@ -683,6 +683,14 @@ def test_stop_drain(drain: bool) -> None:  # noqa: FBT001
         observer.join(timeout=2.0)
 
 
+def test_stop_keeps_drain_result() -> None:
+    """A later stop(), e.g. from __exit__(), does not reset drain_completed."""
+    with BaseObserver(EventEmitter) as observer:
+        observer.stop(drain=True, drain_timeout=5.0)
+        observer.stop()
+    assert observer.drain_completed is True
+
+
 @pytest.mark.parametrize("mode", ["timeout", "self_thread", "dispatcher_crash"])
 def test_stop_drain_failures(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """stop(drain=True) handles timeouts, handler self-stop, and dispatcher crashes without hanging."""
