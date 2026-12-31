@@ -816,11 +816,11 @@ def generate_sub_moved_events(
     def _strip_trailing_separators(path: bytes | str) -> bytes | str:
         separators = os.sep + (os.altsep or "")
         if isinstance(path, bytes):
-            stripped = path.rstrip(os.fsencode(separators))
+            stripped_bytes = path.rstrip(os.fsencode(separators))
             # Keep root paths (b"/", b"C:\\") intact.
-            return stripped if stripped and not stripped.endswith(b":") else path
-        stripped = path.rstrip(separators)
-        return stripped if stripped and not stripped.endswith(":") else path
+            return stripped_bytes if stripped_bytes and not stripped_bytes.endswith(b":") else path
+        stripped_str = path.rstrip(separators)
+        return stripped_str if stripped_str and not stripped_str.endswith(":") else path
 
     # Normalize once, before the loop, so each entry only needs prefix
     # slicing instead of an os.path.relpath() call (which resolves absolute
@@ -835,7 +835,7 @@ def generate_sub_moved_events(
         for directory in directories:
             full_path = os.path.join(root, directory)  # type: ignore[call-overload]
             renamed_path = (
-                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))  # type: ignore[call-overload,arg-type]
+                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))
                 if src_dir_path
                 else ""
             )
@@ -843,7 +843,7 @@ def generate_sub_moved_events(
         for filename in filenames:
             full_path = os.path.join(root, filename)  # type: ignore[call-overload]
             renamed_path = (
-                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))  # type: ignore[call-overload,arg-type]
+                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))
                 if src_dir_path
                 else ""
             )
