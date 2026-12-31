@@ -77,6 +77,10 @@ class SkipRepeatsQueue(queue.Queue):
         self._last_item = _EMPTY
         self._put_lock = threading.Lock()
 
+    def _is_distinct(self, item: Any) -> bool:
+        """Compare with the last pending item while holding the queue mutex."""
+        return item != self._last_item
+
     def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:  # noqa: FBT001,FBT002
         """This method will be used by `eventlet`, when enabled, so we cannot use force proper keyword-only
         arguments nor touch the signature. The base queue interprets the remaining timeout.
@@ -118,7 +122,7 @@ class SkipRepeatsQueue(queue.Queue):
             with self.mutex:
                 # Let the base queue reject all puts after shutdown, including
                 # duplicates. Read shutdown and duplicate state atomically.
-                should_put = getattr(self, "is_shutdown", False) or self._last_item is _EMPTY or item != self._last_item
+                should_put = getattr(self, "is_shutdown", False) or self._last_item is _EMPTY or self._is_distinct(item)
             if should_put:
                 super().put(item, block, timeout)
         finally:

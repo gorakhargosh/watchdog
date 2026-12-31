@@ -87,6 +87,20 @@ class EventQueue(SkipRepeatsQueue):
         ``int``
     """
 
+    def _is_distinct(self, item: Any) -> bool:
+        # An event from an unscheduled watch must not suppress the first
+        # identical event from a new registration on the same path.
+        last = self._last_item
+        if (
+            type(item) is tuple
+            and type(last) is tuple
+            and len(item) == len(last) == 2
+            and isinstance(item[1], ObservedWatch)
+            and item[1] is not last[1]
+        ):
+            return True
+        return super()._is_distinct(item)
+
     def _discard_sentinel(self, sentinel: object) -> bool:
         """Delete an unconsumed control item from the queue if it is still waiting.
 
@@ -856,6 +870,9 @@ class BaseObserver(EventDispatcher):
                     self._supervisor.cancel(watch)
                     self._remove_emitter(emitter)
                     raise
+            else:
+                # All handlers sharing a live emitter use the same watch instance.
+                watch = self._emitter_for_watch[watch].watch
             self._add_handler_for_watch(event_handler, watch)
             self._watches.add(watch)
         return watch
@@ -1053,6 +1070,11 @@ class BaseObserver(EventDispatcher):
 
             for handler in handlers:
                 with self._lock:
+                    # A handler can unschedule and re-register the same path
+                    # while this event is queued or another handler is running.
+                    emitter = self._emitter_for_watch.get(watch)
+                    if emitter is None or emitter.watch is not watch:
+                        break
                     is_active = handler in self._handlers.get(watch, ())
                 if is_active:
                     event.watch_path = watch.path
