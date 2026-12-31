@@ -286,6 +286,34 @@ def test_generate_sub_moved_events_repeated_dirname():
         assert file_events[0].src_path == os.path.join(src_root, "data", "file.txt")
 
 
+def test_generate_sub_moved_events_trailing_separator():
+    """A trailing separator on either root must not corrupt the source paths.
+
+    With a trailing separator on the destination only, the file name used to
+    be glued onto the source root (``oldfile.txt`` instead of
+    ``old/file.txt``); with one on the source only, the result contained a
+    doubled separator.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        dest_root = os.path.join(tmpdir, "new")
+        os.makedirs(os.path.join(dest_root, "sub"))
+        with open(os.path.join(dest_root, "sub", "file.txt"), "w") as f:
+            f.write("")
+        src_root = os.path.join(tmpdir, "old")
+
+        for src, dest in [
+            (src_root, dest_root + os.sep),
+            (src_root + os.sep, dest_root),
+            (src_root + os.sep, dest_root + os.sep),
+        ]:
+            events = list(generate_sub_moved_events(src, dest))
+            src_paths = sorted(event.src_path for event in events)
+            assert src_paths == [
+                os.path.join(src_root, "sub"),
+                os.path.join(src_root, "sub", "file.txt"),
+            ]
+
+
 def test_attrib_event_dispatch():
     attrib_called = None
 

@@ -10,6 +10,7 @@ Changelog
 
 **Other Changes**
 
+- [core] ``generate_sub_moved_events()`` no longer corrupts the source paths of the synthetic moved events when the destination directory is given with a trailing separator (``oldfile.txt`` instead of ``old/file.txt``), and no longer doubles the separator when only the source directory has one.
 - [observers] Keep delivering matching events when ``schedule()`` receives an iterator as its ``event_filter``. (`#1587 <https://github.com/gorakhargosh/watchdog/pull/1587>`__, thanks to @lux-liang)
 - [ci] Build ``manylinux_2_17_riscv64`` and ``musllinux_1_1_riscv64`` pure-Python wheels in the distribution builder workflow. (`#1574 <https://github.com/gorakhargosh/watchdog/pull/1574>`__, thanks to @luhenry)
 - [ci] Build ``musllinux_1_1_*`` pure-Python wheels (``x86_64``, ``aarch64``, ``i686``, ``ppc64le``, ``s390x``, ``armv7l``) in the distribution builder workflow. (`#1517 <https://github.com/gorakhargosh/watchdog/pull/1517>`__, thanks to @dianatofficial)
