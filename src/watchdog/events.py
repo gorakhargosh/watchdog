@@ -812,17 +812,40 @@ def generate_sub_moved_events(
         An iterable of file system events of type :class:`DirMovedEvent` and
         :class:`FileMovedEvent`.
     """
+
+    def _strip_trailing_separators(path: bytes | str) -> bytes | str:
+        separators = os.sep + (os.altsep or "")
+        if isinstance(path, bytes):
+            stripped = path.rstrip(os.fsencode(separators))
+            # Keep root paths (b"/", b"C:\\") intact.
+            return stripped if stripped and not stripped.endswith(b":") else path
+        stripped = path.rstrip(separators)
+        return stripped if stripped and not stripped.endswith(":") else path
+
+    # Normalize once, before the loop, so each entry only needs prefix
+    # slicing instead of an os.path.relpath() call (which resolves absolute
+    # paths, and the current directory, on every entry).
+    src_dir_path = _strip_trailing_separators(src_dir_path)
+    dest_dir_path = _strip_trailing_separators(dest_dir_path)
+    separators = os.sep + (os.altsep or "")
+    if isinstance(dest_dir_path, bytes):
+        separators = os.fsencode(separators)  # type: ignore[assignment]
+
     for root, directories, filenames in os.walk(dest_dir_path):  # type: ignore[type-var]
         for directory in directories:
             full_path = os.path.join(root, directory)  # type: ignore[call-overload]
             renamed_path = (
-                os.path.join(src_dir_path, os.path.relpath(full_path, dest_dir_path)) if src_dir_path else ""  # type: ignore[call-overload]
+                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))  # type: ignore[call-overload,arg-type]
+                if src_dir_path
+                else ""
             )
             yield DirMovedEvent(renamed_path, full_path, is_synthetic=True)
         for filename in filenames:
             full_path = os.path.join(root, filename)  # type: ignore[call-overload]
             renamed_path = (
-                os.path.join(src_dir_path, os.path.relpath(full_path, dest_dir_path)) if src_dir_path else ""  # type: ignore[call-overload]
+                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))  # type: ignore[call-overload,arg-type]
+                if src_dir_path
+                else ""
             )
             yield FileMovedEvent(renamed_path, full_path, is_synthetic=True)
 

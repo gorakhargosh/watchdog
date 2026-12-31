@@ -313,6 +313,18 @@ def test_generate_sub_moved_events_trailing_separator():
                 os.path.join(src_root, "sub", "file.txt"),
             ]
 
+        # Bytes paths get the same treatment.
+        events = list(
+            generate_sub_moved_events(
+                os.fsencode(src_root + os.sep),
+                os.fsencode(dest_root + os.sep),
+            )
+        )
+        assert sorted(event.src_path for event in events) == [
+            os.fsencode(os.path.join(src_root, "sub")),
+            os.fsencode(os.path.join(src_root, "sub", "file.txt")),
+        ]
+
 
 def test_attrib_event_dispatch():
     attrib_called = None
