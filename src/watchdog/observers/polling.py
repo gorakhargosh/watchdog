@@ -21,6 +21,7 @@ Classes
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import threading
@@ -85,7 +86,13 @@ class PollingEmitter(EventEmitter):
         Later snapshots are compared against this one to detect changes.
         """
 
-        self._snapshot = self._take_snapshot()
+        snapshot = self._take_snapshot()
+        # DirectorySnapshot._walk swallows ENOTDIR on the root; reject a
+        # non-directory here so RestartPolicy retries cleanly instead of
+        # falsely reviving and re-emitting DirDeletedEvent.
+        if not snapshot.isdir(self.watch.path):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.watch.path)
+        self._snapshot = snapshot
 
     def queue_events(self, timeout: Seconds) -> None:
         """Wait ``timeout`` seconds, then queue events for any changes.
