@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -28,7 +29,7 @@ from watchdog.events import (  # noqa: E402
     FileSystemEventHandler,
 )
 from watchdog.observers.api import BaseObserver  # noqa: E402
-from watchdog.tricks import AutoRestartTrick, LoggerTrick, ShellCommandTrick, kill_process  # noqa: E402
+from watchdog.tricks import AutoRestartTrick, JSONLoggerTrick, LoggerTrick, ShellCommandTrick, kill_process  # noqa: E402
 from watchdog.utils import WatchdogShutdownError, platform  # noqa: E402
 from watchdog.utils.process_watcher import ProcessWatcher  # noqa: E402
 
@@ -103,6 +104,73 @@ def test_watchmedo_default_patterns_match_absolute_paths(tmpdir):
         assert patterns == ["**"]
         assert ignore_patterns == []
         assert match_any_paths([watched], included_patterns=patterns, case_sensitive=False)
+
+
+def test_watchmedo_log_json_flag():
+    args = watchmedo.cli.parse_args(["log", "--json"])
+    assert args.json is True
+
+
+@pytest.mark.parametrize(
+    ("options", "handler_type"),
+    [([], LoggerTrick), (["--json"], JSONLoggerTrick)],
+)
+def test_watchmedo_log_selects_output_handler(monkeypatch, options, handler_type):
+    selected = {}
+
+    def capture_handler(observer, handler, pathnames, *, recursive):
+        selected["handler"] = handler
+
+    monkeypatch.setattr(watchmedo, "observe_with", capture_handler)
+    args = watchmedo.cli.parse_args(["log", "--debug-force-polling", *options, "."])
+
+    watchmedo.log(args)
+
+    assert isinstance(selected["handler"], handler_type)
+
+
+def test_json_logger_trick_outputs_json_lines(capsys):
+    trick = JSONLoggerTrick()
+    trick.dispatch(FileModifiedEvent(b"caf\xc3\xa9.txt", is_synthetic=True))
+    trick.dispatch(FileMovedEvent("old.txt", "new.txt"))
+    trick.dispatch(EventsLostEvent("watched", is_directory=True))
+
+    output = capsys.readouterr().out
+    assert output.isascii()
+    lines = output.splitlines()
+    assert [json.loads(line) for line in lines] == [
+        {
+            "event_type": "modified",
+            "src_path": "café.txt",
+            "dest_path": "",
+            "is_directory": False,
+            "is_synthetic": True,
+        },
+        {
+            "event_type": "moved",
+            "src_path": "old.txt",
+            "dest_path": "new.txt",
+            "is_directory": False,
+            "is_synthetic": False,
+        },
+        {
+            "event_type": "events_lost",
+            "src_path": "watched",
+            "dest_path": "",
+            "is_directory": True,
+            "is_synthetic": False,
+        },
+    ]
+
+
+def test_json_logger_trick_flushes_each_event(monkeypatch):
+    stdout = Mock()
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    JSONLoggerTrick().dispatch(FileModifiedEvent("file.txt"))
+
+    stdout.write.assert_called_once()
+    stdout.flush.assert_called_once()
 
 
 def make_dummy_script(tmpdir, n=10):

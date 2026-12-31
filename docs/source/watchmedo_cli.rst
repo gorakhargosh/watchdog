@@ -53,6 +53,7 @@ Logs file system events directly to the console.
 *   ``--ignore-patterns="<patterns>"``: Ignores event paths with these patterns (separated by ;).
 *   ``--ignore-directories``: Ignores events for directories.
 *   ``--recursive``: Monitors the directories recursively.
+*   ``--json``: Output each file system event as a JSON Lines record.
 *   ``--interval=TIMEOUT``, ``--timeout=TIMEOUT``: Use this as the polling interval/blocking timeout in seconds (default: 1.0).
 *   ``-q``, ``--quiet``: Minimize output (suppress standard event log messages).
 *   ``-v``, ``--verbose``: Verbose logging.

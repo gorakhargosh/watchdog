@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import logging
 import os
 import shlex
@@ -105,6 +106,32 @@ class LoggerTrick(Trick):
     @echo_events
     def on_events_lost(self, event: EventsLostEvent) -> None:
         pass
+
+
+class JSONLoggerTrick(Trick):
+    """A trick that writes file system events as JSON Lines."""
+
+    @staticmethod
+    def _write_event(event: FileSystemEvent) -> None:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "event_type": event.event_type,
+                    "src_path": _decode_raw_path(event.src_path),
+                    "dest_path": _decode_raw_path(event.dest_path),
+                    "is_directory": event.is_directory,
+                    "is_synthetic": event.is_synthetic,
+                }
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+
+    def on_any_event(self, event: FileSystemEvent) -> None:
+        self._write_event(event)
+
+    def on_events_lost(self, event: EventsLostEvent) -> None:
+        self._write_event(event)
 
 
 class ShellCommandTrick(Trick):
