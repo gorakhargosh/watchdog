@@ -294,6 +294,68 @@ def test_stale_event_does_not_resurrect_an_unscheduled_watch():
     assert watch not in observer._handlers  # noqa: SLF001
 
 
+def test_rescheduling_same_path_ignores_events_from_previous_watch():
+    observer = BaseObserver(EventEmitter)
+    old_watch = observer.schedule(LoggingEventHandler(), "/foobar")
+    observer.event_queue.put((FileModifiedEvent("/foobar/file"), old_watch))
+    observer.unschedule(old_watch)
+
+    handler = Mock(spec=FileSystemEventHandler)
+    new_watch = observer.schedule(handler, "/foobar")
+    assert old_watch == new_watch
+    observer.dispatch_events(observer.event_queue)
+
+    handler.dispatch.assert_not_called()
+    assert observer.event_queue.unfinished_tasks == 0
+
+
+def test_dispatch_stops_if_a_handler_replaces_the_watch():
+    observer = BaseObserver(EventEmitter)
+    first = Mock(spec=FileSystemEventHandler)
+    second = Mock(spec=FileSystemEventHandler)
+
+    def replace_watch(_event):
+        observer.unschedule_all()
+        observer.schedule(first, "/foobar")
+        observer.schedule(second, "/foobar")
+
+    # Whichever handler runs first replaces the watch with the same handlers.
+    first.dispatch.side_effect = second.dispatch.side_effect = replace_watch
+    watch = observer.schedule(first, "/foobar")
+    observer.schedule(second, "/foobar")
+    observer.event_queue.put((FileModifiedEvent("/foobar/file"), watch))
+    observer.dispatch_events(observer.event_queue)
+
+    assert first.dispatch.call_count + second.dispatch.call_count == 1
+    assert observer.event_queue.unfinished_tasks == 0
+
+
+def test_equal_events_across_unschedule_all_reach_only_the_new_watch():
+    observer = BaseObserver(EventEmitter)
+    old_watch = observer.schedule(LoggingEventHandler(), "/foobar")
+    observer.event_queue.put((FileModifiedEvent("/foobar/file"), old_watch))
+    observer.unschedule_all()
+
+    first = Mock(spec=FileSystemEventHandler)
+    second = Mock(spec=FileSystemEventHandler)
+    watch = observer.schedule(first, "/foobar")
+    shared = observer.schedule(second, "/foobar")
+    fresh = FileModifiedEvent("/foobar/file")
+    observer.event_queue.put((fresh, watch))
+    observer.event_queue.put((FileModifiedEvent("/foobar/file"), shared))
+
+    # Coalesce the repeated event on the current watch, but keep it distinct
+    # from the identical event waiting for the previous registration.
+    assert observer.event_queue.qsize() == 2
+    observer.dispatch_events(observer.event_queue)
+    observer.dispatch_events(observer.event_queue)
+
+    for handler in (first, second):
+        handler.dispatch.assert_called_once_with(fresh)
+        assert handler.dispatch.call_args.args[0] is fresh
+    assert observer.event_queue.unfinished_tasks == 0
+
+
 def test_event_dispatcher_timeout_rejects_bool():
     """bool subclasses int; timeout=True must not silently become 1.0s."""
     with pytest.raises(TypeError, match=r"timeout.*bool"):
