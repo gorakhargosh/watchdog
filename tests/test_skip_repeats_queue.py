@@ -64,6 +64,22 @@ def test_allow_nonconsecutive():
     assert q.empty()
 
 
+def test_dequeue_reused_item_keeps_tail_for_duplicate_check():
+    q = SkipRepeatsQueue()
+    first = events.FileCreatedEvent("a.txt")
+    second = events.FileCreatedEvent("b.txt")
+    q.put(first)
+    q.put(second)
+    q.put(first)
+
+    assert q.get_nowait() is first
+    q.put(events.FileCreatedEvent("a.txt"))
+
+    assert q.get_nowait() is second
+    assert q.get_nowait() is first
+    assert q.empty()
+
+
 def test_put_with_watchdog_events():
     # FileSystemEvent.__ne__() uses the key property without
     # doing any type checking. Since _last_item is set to
