@@ -548,7 +548,21 @@ class InotifyWatchGroup(WatchCallback):
             return
         event_mask = self._mask_for_path(path)
         try:
-            wd = self._inotify_fd.add_callback(path, event_mask, self._callback, self._id)
+            wd = self._inotify_fd.add_callback(path, event_mask, self._callback, self._id, idempotent=True)
+            existing = self._tree.nodes_by_wd.get(wd)
+            if existing is not None:
+                existing_path = self._tree.path_of_node(existing)
+                # A detached node can remain in nodes_by_wd while its IN_DELETE
+                # is queued. In that case the descriptor was reused for a new
+                # directory, so it must be inserted into the tree again.
+                if existing_path is not None:
+                    if existing_path != path:
+                        # A recursive walk can discover a directory that was already
+                        # watched at its old path while the IN_MOVED_TO event is
+                        # still queued. Move the existing node now: the source event
+                        # can be dispatched by another inotify callback later.
+                        self._move_watches(existing_path, path)
+                    return
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
