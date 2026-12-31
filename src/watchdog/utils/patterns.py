@@ -64,15 +64,14 @@ def _match_path(
 ) -> bool:
     """Internal function same as :func:`match_path` but does not check arguments."""
     path_cls: type[PurePosixPath | PureWindowsPath] = PurePosixPath if case_sensitive else PureWindowsPath
-    path: PurePosixPath | PureWindowsPath
+    path = path_cls(raw_path)
     if case_sensitive:
-        path = PurePosixPath(raw_path)
+        common_patterns = included_patterns & excluded_patterns
     else:
-        included_patterns = {pattern.lower() for pattern in included_patterns}
-        excluded_patterns = {pattern.lower() for pattern in excluded_patterns}
-        path = PureWindowsPath(raw_path)
+        # Lowercasing can change the length of a glob. Only use it to detect conflicts,
+        # since _full_match already handles case-insensitive matching.
+        common_patterns = {p.lower() for p in included_patterns} & {p.lower() for p in excluded_patterns}
 
-    common_patterns = included_patterns & excluded_patterns
     if common_patterns:
         error = f"conflicting patterns `{common_patterns}` included and excluded"
         raise ValueError(error)
