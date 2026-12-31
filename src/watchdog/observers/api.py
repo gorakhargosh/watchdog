@@ -987,7 +987,8 @@ class BaseObserver(EventDispatcher):
             shutdown/join time). ``None`` (the default) waits indefinitely with
             no deadline. Ignored when ``drain=False``.
         """
-        self._drain_completed = self._drain_event_queue(drain_timeout) if drain else None
+        if drain:
+            self._drain_completed = self._drain_event_queue(drain_timeout)
         self._shutdown_supervisor()
         super().stop()
 
