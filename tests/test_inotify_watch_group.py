@@ -9,6 +9,7 @@ if not platform.is_linux():
 
 import os
 import random
+import shutil
 from typing import TYPE_CHECKING, cast
 
 from watchdog.observers.inotify import InotifyWatchGroup
@@ -405,6 +406,46 @@ def test_queue_overflow_keeps_events_read_before_it(p):
     inotify.deactivate()
 
 
+@pytest.mark.parametrize("child", [False, True])
+def test_directory_recreated_while_its_delete_is_queued(tmp_path, child):
+    root = os.fsencode(os.path.realpath(tmp_path))
+    old = os.path.join(root, b"a", b"doc")
+    parent = os.path.join(root, b"b")
+    new = os.path.join(parent, b"doc")
+    os.makedirs(os.path.join(old, b"sub"))
+
+    fd = InotifyFD()  # not started: this test is the dispatcher
+    group = InotifyWatchGroup(fd, root, event_mask=Mask(WATCHDOG_ALL_EVENTS), is_recursive=True)
+    try:
+        os.mkdir(parent)
+        os.rename(old, new)
+        group._add_callback(parent)  # noqa: SLF001 - force registration before queued events
+        shutil.rmtree(new)
+        os.mkdir(new)
+        watched = [new]
+        if child:
+            watched.append(os.path.join(new, b"x"))
+            os.mkdir(watched[-1])
+
+        for event in fd.read_events():
+            fd.handle_event(event)
+
+        for directory in watched:
+            probe = os.path.join(directory, b"probe")
+            with open(probe, "wb"):
+                pass
+            seen = []
+            for event in fd.read_events():
+                path = group._build_event_source_path(event)  # noqa: SLF001
+                if path is not None:
+                    seen.append(path)
+                fd.handle_event(event)
+            assert probe in seen
+    finally:
+        group.deactivate()
+        fd.close()
+
+
 def test_vanishing_descendant(p):
     vanishing = p("root", "pkg", "vanishing").encode()
     mkdir(p("root", "pkg", "vanishing"), parents=True)
@@ -639,7 +680,7 @@ def test_symlinked_root_mask_strips_dont_follow_only_for_root(p):
     class FakeFD:
         next_wd = 0
 
-        def add_callback(self, path: bytes, mask, callback, id_):
+        def add_callback(self, path: bytes, mask, callback, id_, **kwargs):
             self.next_wd += 1
             masks[path] = mask
             return self.next_wd

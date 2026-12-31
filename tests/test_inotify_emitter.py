@@ -200,7 +200,6 @@ def test_recursive_watch_keeps_directory_moved_into_new_parent(tmp_path):
         assert not observer.is_alive()
 
 
-
 @pytest.mark.parametrize("recursive", [True, False])
 @pytest.mark.parametrize("running", [True, False])
 def test_missing_root_raises_and_can_be_retried(tmp_path, recursive, running):
