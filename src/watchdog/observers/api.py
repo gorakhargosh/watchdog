@@ -503,7 +503,8 @@ class BaseObserver(EventDispatcher):
         """Called on the dispatcher thread after a failed or stopped emitter is revived.
 
         An :class:`~watchdog.events.EventsLostEvent` is queued for ``watch``
-        immediately before this hook runs. Override to observe successful
+        immediately before this hook runs if the watch's event filter allows it.
+        The hook runs regardless of the filter. Override to observe successful
         recoveries (metrics, alerts, or logging). Recovery log verbosity can be
         configured via the standard ``watchdog.utils.supervisor`` and
         ``watchdog.observers.api`` loggers. Ordinary exceptions raised by an
@@ -603,7 +604,8 @@ class BaseObserver(EventDispatcher):
                 return
             with self._drain_lock:
                 if not self._dispatcher_exited:
-                    self.event_queue.put((gap_event, watch))
+                    # Apply the filter without running backend overrides on the supervisor thread.
+                    EventEmitter.queue_event(active_emitter, gap_event)
                     self.event_queue.put(_EmitterRevivedBarrier(watch))
 
     def _report_emitter_error(self, watch: ObservedWatch, exc: Exception, *, recoverable: bool) -> None:

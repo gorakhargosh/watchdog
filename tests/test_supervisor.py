@@ -190,6 +190,36 @@ def test_recoverable_error_revives(caplog: pytest.LogCaptureFixture, *, hook_rai
         _stop_and_assert(obs)
 
 
+@pytest.mark.parametrize(
+    ("event_filter", "expect_gap"),
+    [
+        pytest.param([FileCreatedEvent], False, id="unrelated"),
+        pytest.param([], False, id="empty"),
+        pytest.param([EventsLostEvent], True, id="explicit"),
+        pytest.param([FileSystemEvent], True, id="base-class"),
+    ],
+)
+def test_revival_respects_event_filter(event_filter: list[type[FileSystemEvent]], *, expect_gap: bool) -> None:
+    emitter_cls, _ = _flaky_emitter()
+    revived = threading.Event()
+
+    class _ReviveObserver(BaseObserver):
+        def on_emitter_revived(self, watch: ObservedWatch) -> None:
+            revived.set()
+
+    obs = _ReviveObserver(emitter_cls, timeout=0.05, restart_policy=RestartPolicy(initial_delay=0.02))
+    handler = _RecordingHandler()
+    obs.schedule(handler, "/share", event_filter=event_filter)
+    obs.start()
+    try:
+        # The dispatcher processes any gap event before calling the revival hook.
+        assert revived.wait(timeout=5.0)
+        events, _ = handler.snapshot()
+        assert events == ([EventsLostEvent("/share", is_directory=True)] if expect_gap else [])
+    finally:
+        _stop_and_assert(obs)
+
+
 def test_unrecoverable_error_does_not_retry() -> None:
     emitter_cls, lock, calls = _raising_emitter(PermissionError("denied"))
     obs = BaseObserver(emitter_cls, timeout=0.05, restart_policy=RestartPolicy(initial_delay=0.02))
