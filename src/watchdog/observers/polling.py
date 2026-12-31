@@ -143,11 +143,10 @@ class PollingEmitter(EventEmitter):
             # DirectorySnapshot._walk swallows ENOTDIR on the root, so check
             # directly to detect a watched dir (or file parent) replaced by a file.
             if new_snapshot is None or not new_snapshot.isdir(self.watch.path):
-                if self.watch.is_file:
-                    if self.watch.resolved_path in self._snapshot.paths:
-                        self.queue_event(FileDeletedEvent(self.watch.resolved_path))
-                else:
+                if not self.watch.is_file:
                     self.queue_event(DirDeletedEvent(self.watch.path))
+                elif self.watch.resolved_path in self._snapshot.paths:
+                    self.queue_event(FileDeletedEvent(self.watch.resolved_path))
                 self.stop()
                 return
 
