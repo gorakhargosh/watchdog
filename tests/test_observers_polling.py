@@ -363,3 +363,147 @@ def test_recursive_off_nested_dir(p: P, event_queue: TestEventQueue) -> None:
     nested_prefix = outer + os.sep
     nested = [event for event in found if str(event.src_path).startswith(nested_prefix)]
     assert not nested, f"unexpected nested events for recursive=False: {nested!r}"
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        lambda emitter, parent, target: rm(parent, recursive=True),
+        lambda emitter, parent, target: (os.unlink(target), emitter.queue_events(0), rm(parent, recursive=True)),
+        lambda emitter, parent, target: (rm(parent, recursive=True), touch(parent)),
+    ],
+    ids=["parent_removed", "file_removed_before_parent", "parent_replaced_by_file"],
+)
+def test_file_watch_emits_deleted_and_stops_when_parent_gone(p, event_queue, steps):
+    parent = p("parent")
+    target = p("parent", "watched.txt")
+    mkdir(parent)
+    touch(target)
+
+    watch = ObservedWatch(target, recursive=False)
+    emitter = Emitter(event_queue, watch)
+    emitter.on_thread_start()
+    steps(emitter, parent, target)
+    emitter.queue_events(0)
+
+    events = []
+    while not event_queue.empty():
+        event, _ = event_queue.get_nowait()
+        events.append(event)
+
+    assert [e for e in events if isinstance(e, FileDeletedEvent)] == [FileDeletedEvent(watch.resolved_path)]
+    assert not any(isinstance(e, DirDeletedEvent) for e in events)
+    assert not emitter.should_keep_running()
+
+
+def test_polling_observer_delivers_file_deleted_when_parent_removed(p):
+    from watchdog.events import FileSystemEventHandler
+    from watchdog.observers.polling import PollingObserver
+
+    parent = p("parent")
+    target = p("parent", "watched.txt")
+    mkdir(parent)
+    touch(target)
+
+    received = []
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event):
+            received.append(event)
+
+    observer = PollingObserver(timeout=0.05)
+    watch = observer.schedule(Handler(), target, recursive=False)
+    observer.start()
+    try:
+        ready_deadline = monotonic() + 2
+        while monotonic() < ready_deadline:
+            emitters = observer.emitters
+            if emitters and not isinstance(next(iter(emitters))._snapshot, EmptyDirectorySnapshot):  # noqa: SLF001
+                break
+            sleep(0.01)
+        assert observer.emitters
+        assert not isinstance(next(iter(observer.emitters))._snapshot, EmptyDirectorySnapshot)  # noqa: SLF001
+        rm(parent, recursive=True)
+        deadline = monotonic() + 2
+        while not received and monotonic() < deadline:
+            sleep(0.02)
+    finally:
+        observer.stop()
+        observer.join()
+
+    assert received == [FileDeletedEvent(watch.resolved_path)]
+
+
+def test_dir_watch_stops_with_dir_deleted_when_replaced_by_file(p, event_queue):
+    watched_dir = p("watched")
+    mkdir(watched_dir)
+    touch(p("watched", "child.txt"))
+
+    watch = ObservedWatch(watched_dir, recursive=False)
+    emitter = Emitter(event_queue, watch)
+    emitter.on_thread_start()
+    rm(watched_dir, recursive=True)
+    touch(watched_dir)
+    emitter.queue_events(0)
+
+    events = []
+    while not event_queue.empty():
+        event, _ = event_queue.get_nowait()
+        events.append(event)
+
+    assert events == [DirDeletedEvent(watch.path)]
+    assert not emitter.should_keep_running()
+
+
+def test_polling_emitter_on_thread_start_rejects_file_root(p, event_queue):
+    parent = p("parent")
+    target = p("parent", "watched.txt")
+    mkdir(parent)
+    touch(target)
+    watch = ObservedWatch(target, recursive=False)
+    rm(parent, recursive=True)
+    touch(parent)
+    emitter = Emitter(event_queue, watch)
+    with pytest.raises(NotADirectoryError):
+        emitter.on_thread_start()
+
+
+def test_dir_watch_replaced_by_file_with_restart_policy_does_not_loop(p):
+    from watchdog.events import EventsLostEvent, FileSystemEventHandler
+    from watchdog.observers.polling import PollingObserver
+    from watchdog.utils.supervisor import RestartPolicy
+
+    watched_dir = p("watched")
+    mkdir(watched_dir)
+    received = []
+
+    class Handler(FileSystemEventHandler):
+        def on_any_event(self, event):
+            received.append(event)
+
+    policy = RestartPolicy(initial_delay=0.02, max_delay=0.05, max_retries=2)
+    observer = PollingObserver(timeout=0.05, restart_policy=policy)
+    watch = observer.schedule(Handler(), watched_dir, recursive=False)
+    observer.start()
+    try:
+        ready_deadline = monotonic() + 2
+        while monotonic() < ready_deadline:
+            emitters = observer.emitters
+            if emitters and not isinstance(next(iter(emitters))._snapshot, EmptyDirectorySnapshot):  # noqa: SLF001
+                break
+            sleep(0.01)
+        assert observer.emitters
+        assert not isinstance(next(iter(observer.emitters))._snapshot, EmptyDirectorySnapshot)  # noqa: SLF001
+        rm(watched_dir, recursive=True)
+        touch(watched_dir)
+        deadline = monotonic() + 2
+        while not received and monotonic() < deadline:
+            sleep(0.01)
+        # Allow multiple retry attempts to run; none should falsely revive.
+        sleep(0.25)
+    finally:
+        observer.stop()
+        observer.join()
+
+    assert [e for e in received if isinstance(e, DirDeletedEvent)] == [DirDeletedEvent(watch.path)]
+    assert not any(isinstance(e, EventsLostEvent) for e in received)
