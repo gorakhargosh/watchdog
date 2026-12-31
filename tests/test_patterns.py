@@ -14,6 +14,9 @@ from watchdog.utils.patterns import _match_path, filter_paths, match_any_paths
         ("/users/gorakhargosh/foobar.py", {"*.py"}, {"*.PY"}, True, None, False),
         ("/users/gorakhargosh/", {"*.py"}, {"*.txt"}, False, None, False),
         ("/users/gorakhargosh/foobar.py", {"*.py"}, {"*.PY"}, False, None, ValueError),
+        # Lowercasing the dotted capital I would expand it into two code points.
+        ("İstanbul.PY", {"İstanbul.py"}, set(), False, None, True),
+        ("İstanbul.PY", {"**"}, {"İstanbul.py"}, False, None, False),
         # Relative matching with base_path
         ("/users/gorakhargosh/foobar.py", {"*.py"}, set(), True, "/users/gorakhargosh", True),
         ("/users/gorakhargosh/foobar.py", {"foobar.py"}, set(), True, "/users/gorakhargosh", True),
