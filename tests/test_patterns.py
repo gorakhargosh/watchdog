@@ -21,6 +21,11 @@ from watchdog.utils.patterns import _match_path, filter_paths, match_any_paths
         ("/users/gorakhargosh/sub/foobar.py", {"sub/*.py"}, set(), True, "/users/gorakhargosh", True),
         ("/users/gorakhargosh/sub/foobar.py", {"**/*.py"}, set(), True, "/users/gorakhargosh", True),
         ("/users/gorakhargosh/foobar.pyc", {"*.py"}, {"*.pyc"}, True, "/users/gorakhargosh", False),
+        # The watched directory itself, relative to base_path
+        ("/users/gorakhargosh", {"**"}, {"**/.*"}, True, "/users/gorakhargosh", True),
+        ("/users/gorakhargosh", {"**"}, {"**/.*"}, False, "/users/gorakhargosh", True),
+        ("/users/gorakhargosh", {"*"}, set(), True, "/users/gorakhargosh", False),
+        ("/users/gorakhargosh", {"."}, set(), True, "/users/gorakhargosh", True),
         # Character classes (e.g. [0-9])
         ("/users/gorakhargosh/file3.py", {"**/file[0-9].py"}, set(), True, None, True),
         ("/users/gorakhargosh/filea.py", {"**/file[0-9].py"}, set(), True, None, False),
