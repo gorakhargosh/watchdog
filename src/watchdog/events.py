@@ -835,17 +835,13 @@ def generate_sub_moved_events(
         for directory in directories:
             full_path = os.path.join(root, directory)  # type: ignore[call-overload]
             renamed_path = (
-                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))
-                if src_dir_path
-                else ""
+                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators)) if src_dir_path else ""
             )
             yield DirMovedEvent(renamed_path, full_path, is_synthetic=True)
         for filename in filenames:
             full_path = os.path.join(root, filename)  # type: ignore[call-overload]
             renamed_path = (
-                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators))
-                if src_dir_path
-                else ""
+                os.path.join(src_dir_path, full_path[len(dest_dir_path) :].lstrip(separators)) if src_dir_path else ""
             )
             yield FileMovedEvent(renamed_path, full_path, is_synthetic=True)
 
