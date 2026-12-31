@@ -314,11 +314,24 @@ def test_get_events_returns_while_buffers_keep_arriving():
     assert elapsed < 1
 
 
-def test_get_events_keeps_buffers_that_arrive_together_in_one_batch():
-    """Buffers arriving close together stay in one batch even late in the timeout.
+def test_get_events_does_not_delay_events():
+    """A buffer is returned right away instead of after a full timeout."""
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+    reader._buf_queue.put((_pack_notify_record(FILE_ACTION_CREATED, "file", extended=False, has_next=False), False))  # noqa: SLF001
 
-    Windows can report the two halves of a case-only rename in separate buffers;
-    splitting them across batches leaves the extra deletion uncoalesced.
+    start = monotonic()
+    events = reader.get_events(5)
+    elapsed = monotonic() - start
+
+    assert events == [WinAPINativeEvent(FILE_ACTION_CREATED, "file")]
+    assert elapsed < 1
+
+
+def test_get_events_keeps_a_case_only_rename_in_one_batch():
+    """A deletion waits for the buffer that follows it, even late in the timeout.
+
+    Windows reports the deletion and the two halves of a case-only rename in separate
+    buffers; splitting them across batches leaves the extra deletion uncoalesced.
     """
     reader = DirectoryChangeReader(temp_dir, recursive=False)
 
@@ -326,9 +339,15 @@ def test_get_events_keeps_buffers_that_arrive_together_in_one_batch():
         # The first buffer lands 0.4 s into the 0.5 s timeout, the second 0.25 s
         # later: past the call's timeout, but well within one from the first.
         sleep(0.4)
-        reader._buf_queue.put((winapi._generate_overflow_event(), False))  # noqa: SLF001
+        reader._buf_queue.put((_pack_notify_record(FILE_ACTION_DELETED, "file", extended=False, has_next=False), False))  # noqa: SLF001
         sleep(0.25)
-        reader._buf_queue.put((winapi._generate_overflow_event(), False))  # noqa: SLF001
+        reader._buf_queue.put(  # noqa: SLF001
+            (
+                _pack_notify_record(FILE_ACTION_RENAMED_OLD_NAME, "file", extended=False, has_next=True)
+                + _pack_notify_record(FILE_ACTION_RENAMED_NEW_NAME, "FILE", extended=False, has_next=False),
+                False,
+            )
+        )
 
     feeder = threading.Thread(target=feed, daemon=True)
     feeder.start()
@@ -337,7 +356,42 @@ def test_get_events_keeps_buffers_that_arrive_together_in_one_batch():
     finally:
         feeder.join()
 
-    assert len(events) == 2
+    assert events == [
+        WinAPINativeEvent(FILE_ACTION_RENAMED_OLD_NAME, "file"),
+        WinAPINativeEvent(FILE_ACTION_RENAMED_NEW_NAME, "FILE"),
+    ]
+
+
+def test_events_are_delivered_without_waiting_for_the_timeout(event_queue):
+    """Creations, renames and deletions all arrive long before the emitter timeout."""
+    watched = mkdtemp()
+    old, new = os.path.join(watched, "file"), os.path.join(watched, "FILE")
+    emitter = WindowsApiEmitter(event_queue, ObservedWatch(watched, recursive=False), timeout=10)
+    emitter.start()
+
+    def next_event(*event_types):
+        # Skip the modifications and attribute changes that surround these events.
+        deadline = monotonic() + 5
+        while True:
+            event, _watch = event_queue.get(timeout=max(deadline - monotonic(), 0))
+            if isinstance(event, event_types):
+                return event
+
+    try:
+        with open(old, "wb"):
+            pass
+        assert next_event(FileCreatedEvent) == FileCreatedEvent(old)
+
+        # A case-only rename comes with an extra deletion, which must not show up.
+        os.rename(old, new)
+        assert next_event(FileMovedEvent, FileDeletedEvent) == FileMovedEvent(old, new)
+
+        os.remove(new)
+        assert next_event(FileDeletedEvent) == FileDeletedEvent(new)
+    finally:
+        emitter.stop()
+        emitter.join(timeout=2)
+        rm(watched, recursive=True)
 
 
 def test_drop_case_only_rename_deletions():
