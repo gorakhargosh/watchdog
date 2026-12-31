@@ -6,6 +6,7 @@ import os.path
 import stat
 import struct
 import threading
+import uuid
 from ctypes.wintypes import DWORD
 from queue import Empty, Queue, SimpleQueue
 from time import monotonic, sleep
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from typing import Any, Self
 
 from watchdog.observers import winapi
-from watchdog.observers.read_directory_changes import WindowsApiEmitter, WindowsApiObserver
+from watchdog.observers.read_directory_changes import WindowsApiEmitter, WindowsApiObserver, _is_directory
 from watchdog.observers.winapi import (
     FILE_ACTION_CREATED,
     FILE_ACTION_DELETED,
@@ -876,6 +877,57 @@ def test_emitter_isdir_attrs() -> None:
         DirCreatedEvent(existing_dir),
         FileDeletedEvent(os.path.join(watched, "unknown_gone")),
     ]
+
+
+@pytest.mark.parametrize("root", ["\\\\.\\pipe\\", "\\\\?\\pipe\\", "\\\\.\\PIPE\\", "//./pipe/"])
+def test_isdir_named_pipe(root: str) -> None:
+    """Named pipes are classified without ``os.path.isdir()``, which would connect to them (#1038)."""
+    event = WinAPINativeEvent(FILE_ACTION_CREATED, "name")
+    with patch("os.path.isdir", side_effect=AssertionError("os.path.isdir should not be called")):
+        assert not _is_directory(event, root + "name")
+        assert not _is_directory(event, root + "LOCAL\\name")
+
+
+@pytest.mark.parametrize(
+    "path", ["\\\\.\\pipe\\", "\\\\?\\pipe\\", "\\\\.\\pipeline\\name", "C:\\pipe\\name", "\\\\server\\pipe\\name"]
+)
+def test_isdir_not_named_pipe(path: str) -> None:
+    """The root of the named pipe filesystem and ordinary paths still use ``os.path.isdir()``."""
+    with patch("os.path.isdir", return_value=True) as isdir:
+        assert _is_directory(WinAPINativeEvent(FILE_ACTION_MODIFIED, ""), path)
+    isdir.assert_called_once_with(path)
+
+
+def test_named_pipe_not_connected(event_queue: Queue) -> None:
+    """Watching the named pipe filesystem does not connect to the pipes created in it (#1038)."""
+    _winapi = pytest.importorskip("_winapi")
+    if not hasattr(_winapi, "ConnectNamedPipe"):
+        pytest.skip("_winapi.ConnectNamedPipe is not available.")
+
+    pipe_path = f"\\\\.\\pipe\\watchdog-test-{uuid.uuid4().hex}"
+    emitter = WindowsApiEmitter(event_queue, ObservedWatch("\\\\.\\pipe\\", recursive=False), timeout=0.2)
+    emitter.start()
+    try:
+        sleep(SLEEP_TIME)
+        open_mode = _winapi.PIPE_ACCESS_DUPLEX | _winapi.FILE_FLAG_OVERLAPPED
+        pipe = _winapi.CreateNamedPipe(pipe_path, open_mode, 0, 1, 64, 64, 0, 0)
+        try:
+            # Other processes create pipes too.
+            while (event := event_queue.get(timeout=5)[0]).src_path != pipe_path:
+                pass
+            assert event == FileCreatedEvent(pipe_path)
+
+            # Raises "[WinError 232] The pipe is being closed" if a client has come and gone.
+            overlapped = _winapi.ConnectNamedPipe(pipe, overlapped=True)
+            try:
+                assert _winapi.WaitForSingleObject(overlapped.event, 100) == _winapi.WAIT_TIMEOUT
+            finally:
+                overlapped.cancel()
+        finally:
+            _winapi.CloseHandle(pipe)
+    finally:
+        emitter.stop()
+        emitter.join()
 
 
 def test_path_deleted_live() -> None:
