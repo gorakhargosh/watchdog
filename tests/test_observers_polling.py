@@ -218,32 +218,14 @@ def test_transient_error_in_subdirectory(p, event_queue):
         emitter.join(5)
 
 
-@pytest.mark.flaky(max_runs=3, min_passes=1)
 def test_delete_watched_dir(p, event_queue, emitter):
     rm(p(), recursive=True)
 
-    sleep(SLEEP_TIME)
-    emitter.stop()
-
-    # What we need here for the tests to pass is a collection type
-    # that is:
-    #   * unordered
-    #   * non-unique
-    # A multiset! Python's collections.Counter class seems appropriate.
-    expected = {
-        DirDeletedEvent(p()),
-    }
-
-    got = set()
-
-    while True:
-        try:
-            event, _ = event_queue.get_nowait()
-            got.add(event)
-        except Empty:
-            break
-
-    assert expected == got
+    # Deleting the watch root should stop the emitter without an explicit stop.
+    emitter.join(timeout=5)
+    assert not emitter.is_alive()
+    assert event_queue.get_nowait() == (DirDeletedEvent(p()), emitter.watch)
+    assert event_queue.empty()
 
 
 def test_polling_emitter_attrib(event_queue, tmp_path):
