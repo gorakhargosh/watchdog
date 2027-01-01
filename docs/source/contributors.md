@@ -99,6 +99,7 @@
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/34823"><img src="https://avatars.githubusercontent.com/u/68489755?v=4&size=70" width="70px" height="70px" alt="kostin"/><br /><sub><b>kostin</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=34823" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/lux-liang"><img src="https://avatars.githubusercontent.com/u/249971141?v=4&size=70" width="70px" height="70px" alt="Jialiang Liang"/><br /><sub><b>Jialiang Liang</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=lux-liang" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/taogezhizun"><img src="https://avatars.githubusercontent.com/u/25400535?v=4&size=70" width="70px" height="70px" alt="Jason Liang"/><br /><sub><b>Jason Liang</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=taogezhizun" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/rafixbo"><img src="https://avatars.githubusercontent.com/u/87462837?v=4&size=70" width="70px" height="70px" alt="Nohin Tafsir Rafi"/><br /><sub><b>Nohin Tafsir Rafi</b></sub></a><br /><a href="https://github.com/gorakhargosh/watchdog/commits?author=rafixbo" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>
