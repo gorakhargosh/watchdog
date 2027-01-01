@@ -723,3 +723,60 @@ def test_observe_with():
     assert observer.start.call_count == 1
     assert observer.stop.call_count == 1
     assert observer.join.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "cmdline",
+    [
+        ["log", "."],
+        ["shell-command", "."],
+        ["auto-restart", "-d", ".", "cmd"],
+        ["tricks-from", "tricks.yaml"],
+        ["tricks", "tricks.yaml"],
+    ],
+)
+def test_print_ready_arg_parsing(cmdline):
+    assert not watchmedo.cli.parse_args(cmdline).print_ready
+    args = watchmedo.cli.parse_args([cmdline[0], "--print-ready", *cmdline[1:]])
+    assert args.print_ready
+
+
+@pytest.mark.parametrize("print_ready", [False, True])
+def test_observe_with_ready_message(capsys, print_ready):
+    observer = Mock(spec=BaseObserver)
+    handler = FileSystemEventHandler()
+
+    def mocked_sleep(_):
+        observer.start.assert_called_once()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ("Watches established.\n" if print_ready else "")
+        raise WatchdogShutdownError
+
+    with patch("time.sleep", mocked_sleep):
+        watchmedo.observe_with(observer, handler, ["/path/one"], recursive=True, print_ready=print_ready)
+    observer.stop.assert_called_once()
+    observer.join.assert_called_once()
+
+
+def test_observe_with_ready_message_not_printed_on_start_failure(capsys):
+    observer = Mock(spec=BaseObserver)
+    observer.start.side_effect = OSError("failed to start")
+    with pytest.raises(OSError, match="failed to start"):
+        watchmedo.observe_with(observer, FileSystemEventHandler(), ["/path/one"], recursive=True, print_ready=True)
+    assert capsys.readouterr().err == ""
+
+
+def test_tricks_ready_message(tmp_path, capsys):
+    tricks_file = tmp_path / "tricks.yaml"
+    tricks_file.write_text("tricks:\n- watchdog.tricks.LoggerTrick: {}\n")
+    args = watchmedo.cli.parse_args(["tricks", "--print-ready", "--debug-force-polling", str(tricks_file)])
+
+    def mocked_sleep(_):
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == "Watches established.\n"
+        raise WatchdogShutdownError
+
+    with patch("time.sleep", mocked_sleep):
+        watchmedo.tricks_from(args)

@@ -176,6 +176,7 @@ def observe_with(
     pathnames: list[str],
     *,
     recursive: bool,
+    print_ready: bool = False,
 ) -> None:
     """Single observer thread with a scheduled path and event handler.
 
@@ -187,11 +188,15 @@ def observe_with(
         A list of pathnames to monitor.
     :param recursive:
         ``True`` if recursive; ``False`` otherwise.
+    :param print_ready:
+        Write a readiness message to stderr after all watches start.
     """
     for pathname in set(pathnames):
         observer.schedule(event_handler, pathname, recursive=recursive)
     observer.start()
     try:
+        if print_ready and pathnames:
+            print("Watches established.", file=sys.stderr, flush=True)  # noqa: T201
         while True:
             time.sleep(1)
     except WatchdogShutdownError:
@@ -222,6 +227,11 @@ def schedule_tricks(observer: BaseObserver, tricks: list[dict], pathname: str, *
 
 @command(
     [
+        argument(
+            "--print-ready",
+            action="store_true",
+            help="Print a readiness message to stderr after all watches have started.",
+        ),
         argument("files", nargs="*", help="perform tricks from given file"),
         argument(
             "--python-path",
@@ -321,6 +331,8 @@ def tricks_from(args: Namespace) -> None:
         observers.append(observer)
 
     try:
+        if args.print_ready and any(o.emitters for o in observers):
+            print("Watches established.", file=sys.stderr, flush=True)  # noqa: T201
         while True:
             time.sleep(1)
     except WatchdogShutdownError:
@@ -393,6 +405,11 @@ def tricks_generate_yaml(args: Namespace) -> None:
 
 @command(
     [
+        argument(
+            "--print-ready",
+            action="store_true",
+            help="Print a readiness message to stderr after all watches have started.",
+        ),
         argument(
             "directories",
             nargs="*",
@@ -500,11 +517,16 @@ def log(args: Namespace) -> None:
         observer_cls = Observer
 
     observer = observer_cls(timeout=args.timeout)
-    observe_with(observer, handler, args.directories, recursive=args.recursive)
+    observe_with(observer, handler, args.directories, recursive=args.recursive, print_ready=args.print_ready)
 
 
 @command(
     [
+        argument(
+            "--print-ready",
+            action="store_true",
+            help="Print a readiness message to stderr after all watches have started.",
+        ),
         argument("directories", nargs="*", default=".", help="Directories to watch."),
         argument(
             "-c",
@@ -632,11 +654,16 @@ def shell_command(args: Namespace) -> None:
         cwd=args.cwd,
     )
     observer = observer_cls(timeout=args.timeout)
-    observe_with(observer, handler, args.directories, recursive=args.recursive)
+    observe_with(observer, handler, args.directories, recursive=args.recursive, print_ready=args.print_ready)
 
 
 @command(
     [
+        argument(
+            "--print-ready",
+            action="store_true",
+            help="Print a readiness message to stderr after all watches have started.",
+        ),
         argument("command", help="Long-running command to run in a subprocess."),
         argument(
             "command_args",
@@ -781,7 +808,7 @@ def auto_restart(args: Namespace) -> None:
     handler.start()
     observer = observer_cls(timeout=args.timeout)
     try:
-        observe_with(observer, handler, args.directories, recursive=args.recursive)
+        observe_with(observer, handler, args.directories, recursive=args.recursive, print_ready=args.print_ready)
     except WatchdogShutdownError:
         pass
     finally:
