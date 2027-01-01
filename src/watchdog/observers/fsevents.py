@@ -134,10 +134,10 @@ class FSEventsEmitter(EventEmitter):
         if src_path == self._absolute_watch_path:
             return False
 
-        # Entry creation, deletion and moves affect the parent directory.
+        # Entry creation, deletion, moves and attribute changes belong to the parent watch.
         # Directory modifications instead describe the contents of that directory.
         if (
-            isinstance(event, DirCreatedEvent | DirDeletedEvent | DirMovedEvent)
+            isinstance(event, DirCreatedEvent | DirDeletedEvent | DirMovedEvent | DirAttribEvent)
             and os.path.dirname(event.src_path) == self._absolute_watch_path
         ):
             return False

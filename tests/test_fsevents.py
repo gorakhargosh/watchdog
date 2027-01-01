@@ -1006,3 +1006,27 @@ def test_suppress_history_uses_canonical_watch_path(tmp_path, monkeypatch, path_
     emitter.queue_events(0, [native_event])
 
     assert event_queue.empty()
+
+
+@pytest.mark.parametrize("relative_path", [".", "child", "child/nested"])
+@pytest.mark.parametrize("recursive", [False, True])
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_directory_attributes_respect_recursion(tmp_path, relative_path, *, recursive, as_bytes):
+    from watchdog.events import DirAttribEvent
+
+    root = tmp_path.resolve()
+    target = root / relative_path
+    target.mkdir(parents=True, exist_ok=True)
+    watch_path = os.fsencode(root) if as_bytes else str(root)
+    event_path = os.fsencode(target) if as_bytes else str(target)
+    event_queue = EventQueue()
+    emitter = FSEventsEmitter(event_queue, ObservedWatch(watch_path, recursive=recursive))
+    try:
+        # kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemInodeMetaMod
+        event = _fsevents.NativeEvent(str(target), target.stat().st_ino, 0x20000 | 0x400, 1)
+        emitter.queue_events(0, [event])
+        if recursive or relative_path != "child/nested":
+            assert event_queue.get_nowait()[0] == DirAttribEvent(event_path)
+        assert event_queue.empty()
+    finally:
+        emitter.stop()
