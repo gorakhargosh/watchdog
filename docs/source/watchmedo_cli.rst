@@ -33,6 +33,20 @@ When to use which command?
    * - ``tricks``
      - Combining multiple handlers and pipelines from a single configuration file. See :ref:`tricks` for details.
 
+Waiting for watches to start
+----------------------------
+
+Use ``--print-ready`` with ``log``, ``shell-command``, ``auto-restart`` or
+``tricks`` to print ``Watches established.`` to standard error after all
+configured watches have started. The message is flushed immediately, so
+a script can wait for it without relying on an arbitrary sleep. By default
+no readiness message is printed. This indicates successful startup, not
+that the watches will remain healthy indefinitely.
+
+.. code-block:: bash
+
+    $ watchmedo log --print-ready --recursive .
+
 Commands
 --------
 
