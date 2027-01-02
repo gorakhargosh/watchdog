@@ -44,9 +44,9 @@ pytestmark = pytest.mark.timeout(10)
 def make_emitter(tmp_path):
     emitters = []
 
-    def make(*, recursive=True):
+    def make(*, recursive=True, path=None):
         event_queue = EventQueue()
-        emitter = KqueueEmitter(event_queue, ObservedWatch(str(tmp_path), recursive=recursive), timeout=0.05)
+        emitter = KqueueEmitter(event_queue, ObservedWatch(path or str(tmp_path), recursive=recursive), timeout=0.05)
         emitters.append(emitter)
         # Construction opens descriptors; control() installs them in the kernel.
         emitter.queue_events(0)
@@ -219,6 +219,36 @@ def test_rename_within_watch(tmp_path, make_emitter, is_directory):
     assert str(source) not in descriptors
 
 
+def test_rename_with_relative_watch_path(tmp_path, make_emitter, monkeypatch):
+    (tmp_path / "a").touch()
+    monkeypatch.chdir(tmp_path)
+    emitter, _ = make_emitter(path=".")
+    os.rename("a", "b")
+    moved = FileMovedEvent(os.path.join(".", "a"), os.path.join(".", "b"))
+    events = collect_events(emitter, moved, DirModifiedEvent("."))
+    assert not any(isinstance(event, (FileCreatedEvent, FileDeletedEvent)) for event in events)
+
+
+@pytest.mark.parametrize("spelling", [".", "trailing separator"])
+def test_non_recursive_root_modified_once(tmp_path, make_emitter, monkeypatch, spelling):
+    monkeypatch.chdir(tmp_path)
+    root = "." if spelling == "." else os.path.join(str(tmp_path), "")
+    (tmp_path / "a").touch()
+    emitter, _ = make_emitter(recursive=False, path=root)
+    (tmp_path / "a").rename(tmp_path / "b")
+    events = collect_events(emitter, DirModifiedEvent(root))
+    assert [event for event in events if isinstance(event, DirModifiedEvent)] == [DirModifiedEvent(root)]
+
+
+def test_removed_current_directory_is_reported(tmp_path, make_emitter, monkeypatch):
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    monkeypatch.chdir(watched)
+    emitter, _ = make_emitter(path=".")
+    watched.rmdir()
+    collect_events(emitter, DirDeletedEvent("."))
+
+
 @pytest.mark.parametrize("recursive", [False, True])
 def test_recursive_child_events(tmp_path, make_emitter, recursive):
     directory = tmp_path / "directory"
@@ -305,13 +335,17 @@ def test_register_kevent_ignores_permission_errors(tmpdir, err):
 
 @pytest.mark.parametrize("remove", ["rename", "rmtree"])
 @pytest.mark.parametrize("recursive", [False, True])
-def test_watched_dir_removed_stops_emitter(tmpdir, remove, recursive):
+@pytest.mark.parametrize("relative", [False, True])
+def test_watched_dir_removed_stops_emitter(tmpdir, monkeypatch, remove, recursive, relative):
     """Removing or moving the watched directory must stop the emitter cleanly
     with a DirDeletedEvent, not kill its thread with FileNotFoundError.
 
     See https://github.com/gorakhargosh/watchdog/issues/1436
     """
     watched = os.path.join(str(tmpdir), "A")
+    if relative:
+        monkeypatch.chdir(tmpdir)
+        watched = "A"
     os.makedirs(os.path.join(watched, "sub"))
     with open(os.path.join(watched, "sub", "f"), "w"):
         pass
