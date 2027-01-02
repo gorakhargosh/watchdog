@@ -1225,3 +1225,105 @@ def test_flush_pending_and_init_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         emitter.stop()
         emitter.join(timeout=2.0)
+
+
+@pytest.mark.parametrize(("winerror", "recoverable"), [(2, False), (64, True)])
+def test_reader_error_reaches_on_exception(
+    monkeypatch: pytest.MonkeyPatch, winerror: int, *, recoverable: bool
+) -> None:
+    """An error ending the reader thread must be reported to the handler and stop the emitter."""
+    error = ctypes.WinError(winerror)
+
+    def fail(*_args: Any) -> None:
+        raise error
+
+    # ERROR_FILE_NOT_FOUND: the directory cannot be opened. ERROR_NETNAME_DELETED: a read fails later on.
+    failing_call = "_get_directory_handle" if winerror == 2 else "ReadDirectoryChangesW"
+    _FakeWinEvents().patch_winapi(monkeypatch, **{failing_call: fail})
+
+    reported: list[tuple[Exception, bool]] = []
+    called = threading.Event()
+
+    class Handler(FileSystemEventHandler):
+        def on_exception(self, _event: Any, exc: Exception, *, recoverable: bool, **_kwargs: Any) -> None:
+            reported.append((exc, recoverable))
+            called.set()
+
+    observer = WindowsApiObserver(timeout=0.1)
+    watch = observer.schedule(Handler(), temp_dir)
+    (emitter,) = observer.emitters
+    observer.start()
+    try:
+        assert called.wait(5)
+        emitter.join(5)
+        assert not emitter.is_alive()
+        assert observer.exceptions == {watch: error}
+    finally:
+        observer.stop()
+        observer.join(5)
+    assert reported == [(error, recoverable)]
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_get_events_returns_collected_events_before_reader_error(
+    monkeypatch: pytest.MonkeyPatch, *, flush: bool
+) -> None:
+    """Events read before the failure must survive the teardown of the real reader thread."""
+    fake_events = _FakeWinEvents()
+    error = OSError("read failed")
+    record = struct.pack("<III", 0, FILE_ACTION_CREATED, 2) + "a".encode("utf-16-le")
+    reads = 0
+    release = threading.Event()
+
+    def read(_handle: Any, event_buffer: Any, *args: Any) -> bool:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            assert release.wait(5)
+            raise error
+        ctypes.memmove(event_buffer, record, len(record))
+        fake_events.set(args[4]._obj.hEvent)  # noqa: SLF001
+        return True
+
+    def get_result(_handle: Any, _ov_ptr: Any, transferred_ptr: Any, _wait: Any) -> bool:
+        transferred_ptr._obj.value = len(record)  # noqa: SLF001
+        return True
+
+    fake_events.patch_winapi(monkeypatch, ReadDirectoryChangesW=read, GetOverlappedResult=get_result)
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+    reader._extended = False  # noqa: SLF001
+    reader.start()
+    done = threading.Event()
+    try:
+        if flush:
+            assert reader.enqueue_flush(done)
+        release.set()
+        thread = reader._reader_thread  # noqa: SLF001
+        assert thread is not None
+        thread.join(5)
+        assert not thread.is_alive()
+
+        assert reader.get_events(0.1) == [WinAPINativeEvent(FILE_ACTION_CREATED, "a")]
+        with pytest.raises(OSError, match="read failed"):
+            reader.get_events(0.1)
+        assert done.is_set() is flush
+    finally:
+        reader.stop()
+
+
+def test_reader_error_during_stop_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read failing because stop() is tearing the reader down is not an emitter error."""
+    reader = DirectoryChangeReader(temp_dir, recursive=False)
+
+    def read(*_args: Any) -> None:
+        reader._should_stop = True  # noqa: SLF001  # stop() is called while the read is in flight
+        msg = "handle closed"
+        raise OSError(msg)
+
+    _FakeWinEvents().patch_winapi(monkeypatch, ReadDirectoryChangesW=read)
+    reader._extended = False  # noqa: SLF001
+    reader._run_thread()  # noqa: SLF001
+
+    # Nothing is left in the queue that would reach on_exception().
+    assert reader.get_events(0.1) == []
+    assert reader.get_events(0.1) == []
