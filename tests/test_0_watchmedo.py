@@ -723,6 +723,20 @@ def test_schedule_tricks_without_options(tmp_path):
     assert handler.patterns is None
 
 
+@pytest.mark.parametrize("options", ["[]", '""', "0", "false"])
+def test_schedule_tricks_with_invalid_options(tmp_path, options):
+    # Only a missing value means no options, other values must be a mapping.
+    tricks_file = tmp_path / "tricks.yaml"
+    tricks_file.write_text(f"tricks:\n- watchdog.tricks.LoggerTrick: {options}\n")
+
+    config = watchmedo.load_config(str(tricks_file))
+    observer = Mock(spec=BaseObserver)
+    with pytest.raises(TypeError, match="must be a mapping"):
+        watchmedo.schedule_tricks(observer, config["tricks"], str(tmp_path), recursive=True)
+
+    assert not observer.schedule.called
+
+
 def test_observe_with():
     observer = Mock(spec=BaseObserver)
     handler = FileSystemEventHandler()

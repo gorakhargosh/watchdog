@@ -216,7 +216,7 @@ def schedule_tricks(observer: BaseObserver, tricks: list[dict], pathname: str, *
         for name, value in trick.items():
             trick_cls = load_class(name)
             # A trick listed without options (``- pkg.MyTrick:``) has no value.
-            handler = trick_cls(**(value or {}))
+            handler = trick_cls(**({} if value is None else value))
             trick_pathname = getattr(handler, "source_directory", None) or pathname
             observer.schedule(handler, trick_pathname, recursive=recursive)
 
