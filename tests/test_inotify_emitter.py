@@ -680,7 +680,7 @@ def test_move_out_buffered_events(
     try:
         watch_group = emitter._inotify  # noqa: SLF001
         assert watch_group is not None
-        dq = watch_group._move_event_grouper._queue  # noqa: SLF001
+        pairer = watch_group._move_event_grouper._pairer  # noqa: SLF001
 
         # 1. Real kernel move-out; wait for sentinel so IN_MOVED_FROM is buffered in queue
         mv(p("watched", "sub"), p("outside", "sub"))
@@ -698,12 +698,12 @@ def test_move_out_buffered_events(
             )
         )
         assert (
-            dq.find(lambda it: isinstance(it, PathedInotifyEvent) and it.ev.is_modify and it.ev.name == b"file.txt")
+            pairer.find(lambda it: isinstance(it, PathedInotifyEvent) and it.ev.is_modify and it.ev.name == b"file.txt")
             is not None
         )
 
-        dq.delay = 0
-        while dq._queue:  # noqa: SLF001
+        pairer.grace_period = 0
+        while pairer:
             emitter.queue_events(0)
 
         events = _drain_event_queue(event_queue)
@@ -730,7 +730,7 @@ def test_move_out_and_back(p: P, event_queue: TestEventQueue) -> None:
     try:
         watch_group = emitter._inotify  # noqa: SLF001
         assert watch_group is not None
-        dq = watch_group._move_event_grouper._queue  # noqa: SLF001
+        pairer = watch_group._move_event_grouper._pairer  # noqa: SLF001
         root_wd = watch_group._active_callbacks_by_path[os.fsencode(p("watched"))]  # noqa: SLF001
         sub_bytes = os.fsencode(p("watched", "sub"))
 
@@ -750,8 +750,8 @@ def test_move_out_and_back(p: P, event_queue: TestEventQueue) -> None:
             assert watch_group._id in watch_before.callbacks  # noqa: SLF001
 
         # Drain queued events after delay expires
-        dq.delay = 0
-        while dq._queue:  # noqa: SLF001
+        pairer.grace_period = 0
+        while pairer:
             emitter.queue_events(0)
         _drain_event_queue(event_queue)
 
@@ -789,7 +789,7 @@ def test_unrelated_create_during_pending_move(p: P, event_queue: TestEventQueue)
     try:
         watch_group = emitter._inotify  # noqa: SLF001
         assert watch_group is not None
-        dq = watch_group._move_event_grouper._queue  # noqa: SLF001
+        pairer = watch_group._move_event_grouper._pairer  # noqa: SLF001
         root_wd = watch_group._active_callbacks_by_path[os.fsencode(p("watched"))]  # noqa: SLF001
         wd_a = watch_group._active_callbacks_by_path[os.fsencode(p("watched", "dir_a"))]  # noqa: SLF001
         wd_nested = watch_group._active_callbacks_by_path[os.fsencode(p("watched", "dir_a", "nested"))]  # noqa: SLF001
@@ -809,8 +809,8 @@ def test_unrelated_create_during_pending_move(p: P, event_queue: TestEventQueue)
             InotifyEvent(root_wd, Mask(InotifyConstants.IN_MOVED_TO | InotifyConstants.IN_ISDIR), 10, b"dir_a_new")
         )
 
-        dq.delay = 0
-        while dq._queue:  # noqa: SLF001
+        pairer.grace_period = 0
+        while pairer:
             emitter.queue_events(0)
         events = _drain_event_queue(event_queue)
 
@@ -1178,7 +1178,7 @@ def test_paired_move_preserved_when_source_dir_moved_out(
     try:
         watch_group = emitter._inotify  # noqa: SLF001
         assert watch_group is not None
-        dq = watch_group._move_event_grouper._queue  # noqa: SLF001
+        pairer = watch_group._move_event_grouper._pairer  # noqa: SLF001
 
         # 1. Move file from dir_a to dir_b (paired move within watched root)
         mv(p("watched", "dir_a", "file.txt"), p("watched", "dir_b", "file.txt"))
@@ -1190,7 +1190,7 @@ def test_paired_move_preserved_when_source_dir_moved_out(
         def _is_paired_file_move(it: object) -> bool:
             return not isinstance(it, PathedInotifyEvent) and it[1].path.endswith(b"file.txt")
 
-        assert dq.find(_is_paired_file_move) is not None
+        assert pairer.find(_is_paired_file_move) is not None
 
         # 2. Move dir_a outside while the paired move from dir_a is buffered
         mv(p("watched", "dir_a"), p("outside", "dir_a"))
@@ -1198,8 +1198,8 @@ def test_paired_move_preserved_when_source_dir_moved_out(
         assert sentinel_seen.wait(timeout=5)
 
         # 3. Drain queued events after delay expires
-        dq.delay = 0
-        while dq._queue:  # noqa: SLF001
+        pairer.grace_period = 0
+        while pairer:
             emitter.queue_events(0)
 
         events = _drain_event_queue(event_queue)

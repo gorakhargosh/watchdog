@@ -57,6 +57,7 @@ core:
   - "src/watchdog/utils/dirsnapshot.py"
   - "src/watchdog/utils/errors.py"
   - "src/watchdog/utils/flush.py"
+  - "src/watchdog/utils/move_pairer.py"
   - "src/watchdog/utils/patterns.py"
   - "src/watchdog/utils/platform.py"
   - "src/watchdog/utils/supervisor.py"

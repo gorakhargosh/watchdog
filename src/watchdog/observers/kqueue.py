@@ -54,6 +54,8 @@ Collections and Utility Classes
 # mypy may complain about missing module attributes depending on which platform it's running on.
 # The comment below disables mypy's attribute check.
 # mypy: disable-error-code="attr-defined, name-defined"
+# TODO: KqueueEmitter diffs DirectorySnapshot by inode rather than pairing
+# kernel move cookies, so it does not use MovePairer.
 
 from __future__ import annotations
 
