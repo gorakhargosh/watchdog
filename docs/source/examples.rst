@@ -82,3 +82,28 @@ A common task is to keep a busy directory (such as a ``Downloads`` folder) tidy 
 .. literalinclude:: examples/file_organizer.py
    :language: python
    :linenos:
+
+Resuming Log Reports After a Restart
+------------------------------------
+Which logs still need a report after the worker restarts? Use a small,
+private directory and run one worker from the examples directory::
+
+    python log_reports.py /path/to/inbox
+
+Write to ``batch-01.part`` in the inbox, close it, then rename it to
+``batch-01.log``. The worker treats every ``.log`` file as complete.
+Never append to a published log or reuse its name.
+
+The handler sets a flag so counting stays off the dispatch thread.
+If a notification is missed, the next scan picks up the file. The worker
+scans at startup, on notification and one minute after the previous scan
+finishes. It saves each filename, line count and count of lines starting
+with ``ERROR`` followed by a space in the ``reports`` table in ``reports.sqlite``.
+
+Stop the script with Ctrl+C and publish ``batch-02.log`` the same way.
+On restart the worker skips saved reports and counts any unfinished file
+from the beginning.
+
+.. literalinclude:: examples/log_reports.py
+   :language: python
+   :linenos:
