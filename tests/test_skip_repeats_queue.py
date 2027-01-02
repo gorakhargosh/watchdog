@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import itertools
 import queue
 import threading
@@ -456,3 +457,39 @@ def test_nonblocking_put_can_fail_on_producer_contention(monkeypatch):
     assert q.get_nowait() == "first"
     q.task_done()
     q.join()
+
+
+def test_gevent_like_base_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate gevent.queue.Queue (maxsize=None, no mutex) without importing gevent (#306)."""
+
+    class _GeventLikeQueue:
+        def __init__(self, maxsize: int = 0) -> None:
+            self.maxsize: int | None = maxsize or None
+            self.is_shutdown = False
+            self._items: list[object] = []
+
+        def put(self, item: object, block: bool = True, timeout: float | None = None) -> None:  # noqa: FBT001,FBT002
+            if self.is_shutdown:
+                raise queue.ShutDown
+            self._put(item)
+
+        def _put(self, item: object) -> None:
+            self._items.append(item)
+
+    monkeypatch.setattr(queue, "Queue", _GeventLikeQueue)
+    spec = importlib.util.spec_from_file_location("_bricks_gevent_test", bricks.__file__)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    q = mod.SkipRepeatsQueue()
+    q.put("a")
+    q.put("a")
+    q.put("b")
+    assert q._items == ["a", "b"]  # noqa: SLF001
+
+    if hasattr(queue, "ShutDown"):
+        q.is_shutdown = True
+        with pytest.raises(queue.ShutDown):
+            q.put("b")

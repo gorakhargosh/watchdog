@@ -97,6 +97,9 @@ class EventQueue(SkipRepeatsQueue):
         """
         # self.mutex is queue.Queue's internal threading.Lock protecting self.queue
         # and self.unfinished_tasks from concurrent put()/get() calls.
+        # Replacement queues (e.g. gevent.queue.Queue) do not expose these internals.
+        if not hasattr(self, "mutex"):
+            return False
         with self.mutex:
             for idx, item in enumerate(self.queue):
                 if item is sentinel:
