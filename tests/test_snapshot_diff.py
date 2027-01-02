@@ -173,6 +173,32 @@ def test_delete_symlink_to_existing_file(p):
     assert diff.files_created == []
 
 
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_create_broken_symlink(p):
+    # A broken symlink fails stat(), but it is a real directory entry: its
+    # creation must be reported instead of the link being silently omitted
+    # from the snapshot.
+    mkdir(p("dir"))
+    ref = DirectorySnapshot(p(""))
+    symlink("missing", p("dir", "broken.link"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert diff.files_created == [p("dir", "broken.link")]
+    assert diff.files_moved == []
+    assert diff.files_deleted == []
+
+
+@pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
+def test_delete_broken_symlink(p):
+    mkdir(p("dir"))
+    symlink("missing", p("dir", "broken.link"))
+    ref = DirectorySnapshot(p(""))
+    rm(p("dir", "broken.link"))
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(p("")))
+    assert diff.files_deleted == [p("dir", "broken.link")]
+    assert diff.files_moved == []
+    assert diff.files_created == []
+
+
 def test_dir_modify_on_create(p):
     ref = DirectorySnapshot(p(""))
     wait()
