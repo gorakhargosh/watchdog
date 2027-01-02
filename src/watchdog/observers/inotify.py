@@ -787,6 +787,9 @@ class InotifyEmitter(EventEmitter):
 
     def get_event_mask_from_filter(self) -> Mask:
         """Optimization: Only include events we are filtering in inotify call."""
+        # TODO: Temporarily widen kernel watch masks (including IN_DELETE) while an
+        #  emit_existing startup sync is active and restore them on _end_unfiltered_sync()
+        #  in a follow-up PR without disturbing sibling watches.
         if self._event_filter is None:
             return WATCHDOG_ALL_EVENTS
 
@@ -875,6 +878,7 @@ class InotifyObserver(BaseObserver):
         recursive: bool = False,
         event_filter: Iterable[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
+        emit_existing: bool = False,
     ) -> ObservedWatch:
         # Empty observers need neither a kernel instance nor a reader thread.
         # Allocate under the same lock as schedule/start so every emitter uses
@@ -892,6 +896,7 @@ class InotifyObserver(BaseObserver):
                 recursive=recursive,
                 event_filter=event_filter,
                 follow_symlink=follow_symlink,
+                emit_existing=emit_existing,
             )
 
     def on_thread_stop(self) -> None:
