@@ -160,6 +160,11 @@ class ShellCommandTrick(Trick):
         self.process: subprocess.Popen[bytes] | None = None
         self._process_watchers: set[ProcessWatcher] = set()
 
+    @classmethod
+    def generate_yaml(cls) -> str:
+        # `shell_command` has no default. When it is null, events are only printed.
+        return super().generate_yaml() + "    shell_command: null\n"
+
     def on_any_event(self, event: FileSystemEvent) -> None:
         if event.event_type in {EVENT_TYPE_OPENED, EVENT_TYPE_CLOSED_NO_WRITE}:
             # FIXME: see issue #949, and find a way to better handle that scenario
@@ -324,6 +329,11 @@ class AutoRestartTrick(Trick):
         "debounce_interval",
         removed_in="9.0.0",
     )
+
+    @classmethod
+    def generate_yaml(cls) -> str:
+        # `command` has no default, so give an example to replace.
+        return super().generate_yaml() + '    command: ["python", "-m", "http.server"]\n'
 
     def start(self) -> None:
         if self.debounce_interval:

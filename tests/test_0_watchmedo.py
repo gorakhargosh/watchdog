@@ -707,6 +707,29 @@ def test_generated_tricks_yaml_can_be_loaded(tmp_path, capsys):
     assert handler.ignore_patterns == ["**/version.py"]
 
 
+@pytest.mark.parametrize(
+    ("trick_cls", "attribute", "expected"),
+    [
+        (ShellCommandTrick, "shell_command", None),
+        (AutoRestartTrick, "command", ["python", "-m", "http.server"]),
+    ],
+)
+def test_generated_tricks_yaml_has_required_options(tmp_path, capsys, trick_cls, attribute, expected):
+    tricks_file = tmp_path / "tricks.yaml"
+    args = watchmedo.cli.parse_args(["generate-tricks-yaml", f"watchdog.tricks.{trick_cls.__name__}"])
+    watchmedo.tricks_generate_yaml(args)
+    tricks_file.write_text(capsys.readouterr().out)
+
+    config = watchmedo.load_config(str(tricks_file))
+    observer = Mock(spec=BaseObserver)
+    watchmedo.schedule_tricks(observer, config["tricks"], str(tmp_path), recursive=True)
+
+    handler = observer.schedule.call_args[0][0]
+    assert isinstance(handler, trick_cls)
+    assert getattr(handler, attribute) == expected
+    assert handler.patterns == ["**/*.py", "**/*.js"]
+
+
 def test_schedule_tricks_without_options(tmp_path):
     # A trick listed with no options is loaded as ``None`` by YAML.
     tricks_file = tmp_path / "tricks.yaml"
