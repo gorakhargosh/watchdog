@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from watchdog.events import FileModifiedEvent
+from watchdog.events import FileClosedEvent, FileCreatedEvent, FileModifiedEvent, FileMovedEvent
 
 EXAMPLES_DIR = Path("docs/source/examples")
 EXAMPLES = [str(p) for p in sorted(EXAMPLES_DIR.glob("*.py")) if p.name != "__init__.py"]
@@ -34,6 +34,32 @@ def test_example(script_path: str, tmp_path: Path) -> None:
         with patch.object(module.logger, "info") as log:
             module.event_handler.dispatch(event)
         log.assert_called_once_with(event)
+    elif Path(script_path).name == "save_events.py":
+        target = str(watched_directory / "example.txt")
+        swap = str(watched_directory / "example.txt.swp")
+
+        for close_events in (True, False):
+            handler = module.SaveEventHandler(target, close_events=close_events)
+            with patch.object(module.logger, "info") as log:
+                handler.dispatch(FileModifiedEvent(swap))
+                handler.dispatch(FileClosedEvent(swap))
+                handler.dispatch(FileMovedEvent(target, swap))
+                log.assert_not_called()
+
+                handler.dispatch(FileModifiedEvent(target))
+                assert log.call_count == (0 if close_events else 1)
+                log.reset_mock()
+
+                handler.dispatch(FileCreatedEvent(target))
+                assert log.call_count == (0 if close_events else 1)
+                log.reset_mock()
+
+                handler.dispatch(FileClosedEvent(target))
+                assert log.call_count == (1 if close_events else 0)
+                log.reset_mock()
+
+                handler.dispatch(FileMovedEvent(swap, target))
+                log.assert_called_once_with("Save-like event for %s", handler.filename)
     elif Path(script_path).name == "callable_event_handler.py":
         event = FileModifiedEvent(str(watched_directory / "example.txt"))
         with patch.object(module.logger, "info") as log:

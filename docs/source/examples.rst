@@ -59,6 +59,27 @@ Observers watch directories, not individual files. To monitor one file, schedule
    :language: python
    :linenos:
 
+Reacting to File Saves
+----------------------
+Some editors save a file by overwriting it in place; others rename a temporary
+file over the original. This example watches the parent directory and handles
+both cases, ignoring changes to unrelated editor swap files::
+
+    python save_events.py /path/to/directory [filename]
+
+.. literalinclude:: examples/save_events.py
+   :language: python
+   :linenos:
+
+On Linux with the inotify backend, a :class:`watchdog.events.FileClosedEvent`
+reports that a file opened for writing has closed, so ordinary modification
+events can be ignored. Other backends report creation or modification events
+instead; they cannot generally tell whether a writer has finished. This is a
+best-effort save notification, not a guarantee that a file is ready for
+processing. An atomic save may instead appear as a move into the target
+filename. Combine this filter with the debouncing example below if one save
+generates multiple notifications.
+
 Logging Trick
 -------------
 Watchdog also includes built-in "tricks" (pre-implemented event handlers). For instance, the :class:`watchdog.tricks.LoggerTrick` automatically logs events. Here is how you can use it:
