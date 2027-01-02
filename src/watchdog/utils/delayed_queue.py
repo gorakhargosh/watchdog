@@ -1,12 +1,18 @@
 """:module: watchdog.utils.delayed_queue
 :author: thomas.amland@gmail.com (Thomas Amland)
 :author: Mickaël Schoentgen <contact@tiger-222.fr>
+
+.. deprecated:: 7.2.0
+    ``DelayedQueue`` is deprecated and will be removed in ``9.0.0``.
+    Use :class:`watchdog.utils.move_pairer.MovePairer` for move-event pairing,
+    or open an issue if you rely on a missing feature.
 """
 
 from __future__ import annotations
 
 import threading
 import time
+import warnings
 from collections import deque
 from typing import TYPE_CHECKING, Generic, TypeVar
 
@@ -21,7 +27,23 @@ T = TypeVar("T")
 
 
 class DelayedQueue(Generic[T]):
+    """Thread-safe FIFO queue with optional per-item delivery delay.
+
+    .. deprecated:: 7.2.0
+        Deprecated and scheduled for removal in ``9.0.0``. Use
+        :class:`~watchdog.utils.move_pairer.MovePairer` for move-event pairing,
+        or open an issue if you rely on a missing feature.
+    """
+
     def __init__(self, delay: Seconds) -> None:
+        warnings.warn(
+            "'DelayedQueue' is deprecated and will be removed in 9.0.0. "
+            "Use 'watchdog.utils.move_pairer.MovePairer' for move-event pairing, "
+            "or open an issue at https://github.com/gorakhargosh/watchdog/issues "
+            "if you need a missing feature.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.delay = delay
         self._lock = threading.Lock()
         self._not_empty = threading.Condition(self._lock)

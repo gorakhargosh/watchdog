@@ -10,10 +10,15 @@ from watchdog.utils import delayed_queue
 from watchdog.utils.delayed_queue import DelayedQueue
 
 
+def _make_queue(delay: float) -> DelayedQueue[str]:
+    with pytest.warns(DeprecationWarning, match="'DelayedQueue' is deprecated"):
+        return DelayedQueue[str](delay)
+
+
 @pytest.mark.flaky(max_runs=5, min_passes=1)
 def test_delayed_get():
     delay = 2
-    q = DelayedQueue[str](delay)
+    q = _make_queue(delay)
     q.put("", delay=True)
     inserted = time.monotonic()
     q.get()
@@ -28,7 +33,7 @@ def test_delayed_get():
 
 @pytest.mark.flaky(max_runs=5, min_passes=1)
 def test_nondelayed_get():
-    q = DelayedQueue[str](2)
+    q = _make_queue(2)
     q.put("")
     inserted = time.monotonic()
     q.get()
@@ -52,7 +57,7 @@ def test_delay_ignores_wall_clock_adjustments(monkeypatch, clock_adjustment):
     clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: wall_time, sleep=sleep)
     monkeypatch.setattr(delayed_queue, "time", clock)
 
-    queue = DelayedQueue[str](1)
+    queue = _make_queue(1)
     queue.put("event", delay=True)
     elapsed += 0.25
     wall_time += 0.25 + clock_adjustment
@@ -61,13 +66,25 @@ def test_delay_ignores_wall_clock_adjustments(monkeypatch, clock_adjustment):
     assert sleeps == [0.75]
 
 
+@pytest.mark.parametrize("parameterized", [False, True])
+def test_deprecated_delayed_queue(*, parameterized: bool) -> None:
+    with pytest.warns(
+        DeprecationWarning,
+        match=r"'DelayedQueue' is deprecated and will be removed in 9\.0\.0",
+    ) as record:
+        queue = DelayedQueue[str](2) if parameterized else DelayedQueue(2)
+    if not parameterized:
+        assert record[0].filename == __file__
+    assert queue.delay == 2
+
+
 def test_delay_attribute():
-    queue = DelayedQueue[str](2)
+    queue = _make_queue(2)
     assert queue.delay == 2
 
 
 def test_deprecated_delay_sec_attribute():
-    queue = DelayedQueue[str](2)
+    queue = _make_queue(2)
 
     with pytest.warns(
         DeprecationWarning,
@@ -84,7 +101,7 @@ def test_deprecated_delay_sec_attribute():
 
 @pytest.mark.parametrize("remove_while_sleeping", [False, True])
 def test_mixed_delays(monkeypatch, remove_while_sleeping):
-    q = DelayedQueue[str](0.25)
+    q = _make_queue(0.25)
     q.put("a", delay=False)
     q.put("b", delay=True)
     q.put("c", delay=False)
