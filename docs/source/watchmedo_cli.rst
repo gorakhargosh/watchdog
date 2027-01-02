@@ -154,7 +154,7 @@ Starts a long-running subprocess (like a development server, worker, or test sui
 .. note::
 
    **Executables vs. Shell Built-ins:**
-   Unlike ``watchmedo shell-command``, ``auto-restart`` executes binary programs directly without a shell (using ``shell=False``).
+   ``auto-restart`` executes binary programs directly without a shell (using ``shell=False``).
 
    * **Standard executables (Python, Node, Go, etc.):**
      Pass the executable followed by ``--`` and its arguments:
@@ -175,8 +175,8 @@ Starts a long-running subprocess (like a development server, worker, or test sui
      * **``/c``**: The Windows flag telling ``cmd.exe`` to carry out the specified command string and then terminate.
      * **``--no-restart-on-command-exit``**: Prevents ``watchmedo`` from restarting immediately upon completion (avoiding an infinite loop for short-lived commands).
 
-   * **Alternative (Recommended for shell commands):**
-     If you only need to run shell commands or built-ins upon file changes, use ``watchmedo shell-command`` instead, which automatically runs through your system shell:
+   * **Alternative (Recommended for short-lived commands):**
+     If you only need to run a command upon file changes, use ``watchmedo shell-command`` instead, which runs batch files (``npm.cmd``) and common built-ins with ``cmd.exe`` by itself:
 
      .. code-block:: powershell
 

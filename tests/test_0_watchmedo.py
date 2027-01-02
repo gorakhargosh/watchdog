@@ -290,6 +290,36 @@ def test_shell_command_windows_path_with_spaces_is_single_argument(tmpdir, capfd
     assert captured.out.strip() == src_path
 
 
+@pytest.mark.skipif(not platform.is_windows(), reason="Windows-specific: batch files need cmd.exe")
+@pytest.mark.parametrize("command", ["show", "show.cmd"])
+@pytest.mark.parametrize(
+    "name",
+    ["plain.txt", "with space.txt", "a&b.txt", "a & b^c.txt", "100%.txt", "%OS%.txt", "!OS!.txt", "a;b,c=(d).txt"],
+)
+def test_shell_command_windows_batch_file(command, name, tmpdir, monkeypatch):
+    # Like ``npm``, which is ``npm.cmd``: found without its extension, and the
+    # arguments reach the program behind the batch file as they are.
+    title = r'the "a\" title'
+    output = tmpdir.join("args.txt")
+    script = tmpdir.join("show.py")
+    script.write(f"import sys; open({str(output)!r}, 'w').write('|'.join(sys.argv[1:]))")
+    tmpdir.join("show.cmd").write(f'@"{sys.executable}" "{script}" %*\n')
+    monkeypatch.setenv("PATH", str(tmpdir))
+    trick = ShellCommandTrick(f"{command} '{title}' ${{watch_src_path}}", wait_for_process=True)
+    trick.on_any_event(FileModifiedEvent(f"src\\{name}"))
+    assert trick.process.returncode == 0
+    assert output.read() == f"{title}|src\\{name}"
+
+
+@pytest.mark.skipif(not platform.is_windows(), reason="Windows-specific: echo is built into cmd.exe")
+def test_shell_command_windows_builtin(tmpdir, monkeypatch, capfd):
+    # Git for Windows may bring its own echo.exe.
+    monkeypatch.setenv("PATH", str(tmpdir))
+    trick = ShellCommandTrick("echo ${watch_event_type} ${watch_src_path}", wait_for_process=True)
+    trick.on_any_event(FileModifiedEvent("src\\main.py"))
+    assert capfd.readouterr().out.strip() == "modified src\\main.py"
+
+
 @pytest.mark.skipif(
     platform.is_windows(),
     reason="POSIX-specific: tests single-argument path handling",

@@ -29,7 +29,9 @@ import contextlib
 import functools
 import logging
 import os
+import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -64,6 +66,45 @@ def _strip_quoting_marks(token: str) -> str:
     if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
         return token[1:-1]
     return token
+
+
+# Commands that exist only inside ``cmd.exe``; there is no program to start.
+_CMD_BUILTINS = frozenset(
+    {"cls", "copy", "del", "dir", "echo", "erase", "md", "mkdir", "move", "rd", "ren", "rename", "rmdir", "type"}
+)
+_CMD_PLAIN_ARGUMENT = re.compile(r"[A-Za-z0-9#$*+\-./:?@\\_]+")
+
+
+def _quote_for_cmd(argument: str) -> str:
+    """Quote an argument so that ``cmd.exe`` passes it on without interpreting it."""
+    if _CMD_PLAIN_ARGUMENT.fullmatch(argument):
+        return argument
+    # The program behind a batch file reads ``\"`` as an escaped quote, so
+    # backslashes are doubled before a quote, including the closing one.
+    argument = re.sub(r'(\\*)("|\Z)', r"\1\1\2\2", argument)
+    # Quotes do not stop ``%NAME%`` from being expanded. ``%cd:~,%`` expands to
+    # nothing and separates the percent sign from the name after it.
+    argument = argument.replace("%", "%%cd:~,%")
+    return f'"{argument}"'
+
+
+def _resolve_windows_command(argv: list[str]) -> list[str] | str:
+    """Return ``argv`` in a form that ``subprocess.Popen`` can start on Windows.
+
+    Without a shell, Windows only looks for ``.exe`` files. Batch files such as
+    ``npm.cmd`` and the built-in commands of ``cmd.exe`` are therefore run with
+    ``cmd.exe``, with every argument quoted for it.
+    """
+    if not argv:
+        return argv
+    program = argv[0]
+    if program.lower() not in _CMD_BUILTINS:
+        found = shutil.which(program)
+        if found is None or not found.lower().endswith((".bat", ".cmd")):
+            return argv
+        program = os.path.abspath(found)
+    command = " ".join(_quote_for_cmd(argument) for argument in (program, *argv[1:]))
+    return f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /e:on /v:off /s /c "{command}"'
 
 
 def _decode_raw_path(path: str | bytes) -> str:
@@ -113,7 +154,9 @@ class ShellCommandTrick(Trick):
     The command is parsed with :func:`shlex.split` and executed without a
     shell, so shell metacharacters (``;``, ``&&``, ``|``, ``>``, ``$(...)``)
     in file names cannot be interpreted. Note that, for the same reason, shell
-    operators used in the command itself are no longer supported.
+    operators used in the command itself are no longer supported. On Windows,
+    batch files (``npm.cmd``) and built-in commands (``echo``) are run with
+    ``cmd.exe``, and their arguments are quoted for it.
 
     :param shell_command:
         The shell command to execute.
@@ -217,9 +260,9 @@ class ShellCommandTrick(Trick):
             # No shell requested: split the command with ``shlex`` and run it
             # directly, so shell metacharacters in watched paths cannot be
             # interpreted without the user asking for a shell.
-            argv = shlex.split(command, posix=not platform.is_windows())
+            argv: list[str] | str = shlex.split(command, posix=not platform.is_windows())
             if platform.is_windows():
-                argv = [_strip_quoting_marks(token) for token in argv]
+                argv = _resolve_windows_command([_strip_quoting_marks(token) for token in argv])
             self.process = subprocess.Popen(argv, shell=False, cwd=self.cwd)
         if self.wait_for_process:
             self.process.wait()
