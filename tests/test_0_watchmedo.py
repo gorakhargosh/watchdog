@@ -690,6 +690,22 @@ tricks:
     assert checkpoint
 
 
+@pytest.mark.parametrize(
+    "existing", ["", "tricks:\n- watchdog.tricks.LoggerTrick: {}", "tricks:\n- watchdog.tricks.LoggerTrick: {}\n"]
+)
+def test_append_tricks_yaml(tmp_path, existing):
+    tricks_file = tmp_path / "tricks.yaml"
+    tricks_file.write_text(existing, encoding="utf-8")
+    args = watchmedo.cli.parse_args(
+        ["generate-tricks-yaml", "--append-to-file", str(tricks_file), "watchdog.tricks.LoggerTrick"]
+    )
+    watchmedo.tricks_generate_yaml(args)
+
+    config = watchmedo.load_config(str(tricks_file))
+    assert len(config["tricks"]) == (2 if existing else 1)
+    assert config["tricks"][-1]["watchdog.tricks.LoggerTrick"]["patterns"] == ["**/*.py", "**/*.js"]
+
+
 def test_generated_tricks_yaml_can_be_loaded(tmp_path, capsys):
     tricks_file = tmp_path / "tricks.yaml"
     args = watchmedo.cli.parse_args(["generate-tricks-yaml", "watchdog.tricks.LoggerTrick"])
