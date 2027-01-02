@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from contextlib import nullcontext
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -93,7 +94,8 @@ class SkipRepeatsQueue(queue.Queue):
         producer lock without a timed conversion. Actual waits retain the
         underlying platform's timeout limits.
         """
-        bounded = self.maxsize > 0
+        # gevent.queue.Queue sets maxsize=None when unbounded and has no .mutex.
+        bounded = self.maxsize is not None and self.maxsize > 0
         if bounded and block and timeout is not None and timeout < 0:
             raise ValueError("'timeout' must be a non-negative number")
 
@@ -115,7 +117,7 @@ class SkipRepeatsQueue(queue.Queue):
             raise queue.Full
 
         try:
-            with self.mutex:
+            with getattr(self, "mutex", nullcontext()):
                 # Let the base queue reject all puts after shutdown, including
                 # duplicates. Read shutdown and duplicate state atomically.
                 should_put = getattr(self, "is_shutdown", False) or self._last_item is _EMPTY or item != self._last_item
