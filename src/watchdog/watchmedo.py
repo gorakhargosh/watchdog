@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
 import os.path
+import signal
 import sys
 import time
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
+from contextlib import contextmanager
 from io import StringIO
 from textwrap import dedent
 from typing import TYPE_CHECKING, Any
@@ -22,7 +25,7 @@ from watchdog.version import VERSION_STRING
 
 if TYPE_CHECKING:
     from argparse import Namespace, _SubParsersAction
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from watchdog.events import FileSystemEventHandler
     from watchdog.observers import ObserverType
@@ -170,6 +173,54 @@ def parse_patterns(
     return patterns, ignore_patterns
 
 
+@contextmanager
+def _termination_signal_handlers() -> Iterator[None]:
+    """Raise WatchdogShutdownError when a termination signal is received.
+
+    Long-running commands catch the exception to stop their observer and
+    tricks gracefully. Without it, SIGTERM kills watchmedo with the default
+    action and subprocesses started by tricks (for instance the command of
+    an AutoRestartTrick, which runs in its own process group) keep running
+    as orphans (#609).
+
+    The previous handlers are restored on exit, unless a shutdown was
+    requested: the signals stay ignored then, so a second signal cannot
+    interrupt the cleanup that is already running.
+    """
+    termination_signals = {signal.SIGTERM, signal.SIGINT}
+    if hasattr(signal, "SIGHUP"):
+        termination_signals.add(signal.SIGHUP)
+
+    shutdown_requested = False
+
+    def handler_termination_signal(_signum: signal._SIGNUM, _frame: object) -> None:
+        nonlocal shutdown_requested
+        shutdown_requested = True
+        # Neuter all signals so that we don't attempt a double shutdown
+        for signum in termination_signals:
+            signal.signal(signum, signal.SIG_IGN)
+        raise WatchdogShutdownError
+
+    previous_handlers: dict[signal.Signals, Any] = {}
+    try:
+        for signum in termination_signals:
+            previous_handlers[signum] = signal.signal(signum, handler_termination_signal)
+    except ValueError:
+        # signal.signal() only works in the main thread. Library callers on
+        # other threads keep the previous behaviour (no handler installed).
+        for signum, previous_handler in previous_handlers.items():
+            signal.signal(signum, previous_handler)
+        yield
+        return
+
+    try:
+        yield
+    finally:
+        if not shutdown_requested:
+            for signum, previous_handler in previous_handlers.items():
+                signal.signal(signum, previous_handler)
+
+
 def observe_with(
     observer: BaseObserver,
     event_handler: FileSystemEventHandler,
@@ -188,18 +239,29 @@ def observe_with(
     :param recursive:
         ``True`` if recursive; ``False`` otherwise.
     """
-    for pathname in set(pathnames):
-        observer.schedule(event_handler, pathname, recursive=recursive)
-    observer.start()
-    try:
-        while True:
-            time.sleep(1)
-    except WatchdogShutdownError:
-        observer.stop()
-    observer.join()
+    with _termination_signal_handlers():
+        started = False
+        try:
+            for pathname in set(pathnames):
+                observer.schedule(event_handler, pathname, recursive=recursive)
+            observer.start()
+            started = True
+            while True:
+                time.sleep(1)
+        except WatchdogShutdownError:
+            with contextlib.suppress(WatchdogShutdownError):
+                observer.stop()
+        if started:
+            observer.join()
 
 
-def schedule_tricks(observer: BaseObserver, tricks: list[dict], pathname: str, *, recursive: bool) -> None:
+def schedule_tricks(
+    observer: BaseObserver,
+    tricks: list[dict],
+    pathname: str,
+    *,
+    recursive: bool,
+) -> list[FileSystemEventHandler]:
     """Schedules tricks with the specified observer and for the given watch
     path.
 
@@ -211,13 +273,38 @@ def schedule_tricks(observer: BaseObserver, tricks: list[dict], pathname: str, *
         A path name which should be watched.
     :param recursive:
         ``True`` if recursive; ``False`` otherwise.
+    :returns:
+        The created trick handlers, in scheduling order.
     """
+    handlers: list[FileSystemEventHandler] = []
     for trick in tricks:
         for name, value in trick.items():
             trick_cls = load_class(name)
             handler = trick_cls(**value)
             trick_pathname = getattr(handler, "source_directory", None) or pathname
             observer.schedule(handler, trick_pathname, recursive=recursive)
+            handlers.append(handler)
+    return handlers
+
+
+def _start_tricks(handlers: list[FileSystemEventHandler]) -> None:
+    """Start tricks that manage subprocesses, such as AutoRestartTrick."""
+    for handler in handlers:
+        start = getattr(handler, "start", None)
+        if callable(start):
+            start()
+
+
+def _stop_tricks(handlers: list[FileSystemEventHandler]) -> None:
+    """Stop tricks that manage subprocesses, such as AutoRestartTrick."""
+    for handler in handlers:
+        stop = getattr(handler, "stop", None)
+        if callable(stop):
+            # Shutdown is already in progress: a second shutdown request
+            # raised while a trick stops must not abort the cleanup of
+            # the remaining tricks and observers.
+            with contextlib.suppress(WatchdogShutdownError):
+                stop()
 
 
 @command(
@@ -297,38 +384,54 @@ def tricks_from(args: Namespace) -> None:
         observer_cls = Observer
 
     add_to_sys_path(path_split(args.python_path))
-    observers = []
     for tricks_file in args.files:
-        observer = observer_cls(timeout=args.timeout)
-
         if not os.path.exists(tricks_file):
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), tricks_file)
 
-        config = load_config(tricks_file)
-
+    observers: list[BaseObserver] = []
+    started_observers: list[BaseObserver] = []
+    handlers: list[FileSystemEventHandler] = []
+    with _termination_signal_handlers():
         try:
-            tricks = config[CONFIG_KEY_TRICKS]
-        except KeyError as e:
-            error = f"No {CONFIG_KEY_TRICKS!r} key specified in {tricks_file!r}."
-            raise KeyError(error) from e
+            for tricks_file in args.files:
+                observer = observer_cls(timeout=args.timeout)
+                observers.append(observer)
 
-        if CONFIG_KEY_PYTHON_PATH in config:
-            add_to_sys_path(config[CONFIG_KEY_PYTHON_PATH])
+                config = load_config(tricks_file)
 
-        dir_path = os.path.dirname(tricks_file) or os.path.relpath(os.getcwd())
-        schedule_tricks(observer, tricks, dir_path, recursive=args.recursive)
-        observer.start()
-        observers.append(observer)
+                try:
+                    tricks = config[CONFIG_KEY_TRICKS]
+                except KeyError as e:
+                    error = f"No {CONFIG_KEY_TRICKS!r} key specified in {tricks_file!r}."
+                    raise KeyError(error) from e
 
-    try:
-        while True:
-            time.sleep(1)
-    except WatchdogShutdownError:
-        for o in observers:
-            o.unschedule_all()
-            o.stop()
-    for o in observers:
-        o.join()
+                if CONFIG_KEY_PYTHON_PATH in config:
+                    add_to_sys_path(config[CONFIG_KEY_PYTHON_PATH])
+
+                dir_path = os.path.dirname(tricks_file) or os.path.relpath(os.getcwd())
+                file_handlers = schedule_tricks(observer, tricks, dir_path, recursive=args.recursive)
+                handlers.extend(file_handlers)
+                _start_tricks(file_handlers)
+                observer.start()
+                started_observers.append(observer)
+
+            while True:
+                time.sleep(1)
+        except WatchdogShutdownError:
+            for o in observers:
+                o.unschedule_all()
+        finally:
+            # Also runs when setup fails partway (bad config, unstartable
+            # trick): already started tricks and observers must not be
+            # left behind, and a failing trick stop must not skip the
+            # observer cleanup.
+            try:
+                _stop_tricks(handlers)
+            finally:
+                for o in observers:
+                    o.stop()
+                for o in started_observers:
+                    o.join()
 
 
 @command(
@@ -739,8 +842,6 @@ def auto_restart(args: Namespace) -> None:
 
         observer_cls = Observer
 
-    import signal
-
     from watchdog.tricks import AutoRestartTrick
 
     if not args.directories:
@@ -748,22 +849,6 @@ def auto_restart(args: Namespace) -> None:
 
     # Allow either signal name or number.
     stop_signal = getattr(signal, args.signal) if args.signal.startswith("SIG") else int(args.signal)
-
-    # Handle termination signals by raising a semantic exception which will
-    # allow us to gracefully unwind and stop the observer
-    termination_signals = {signal.SIGTERM, signal.SIGINT}
-
-    if hasattr(signal, "SIGHUP"):
-        termination_signals.add(signal.SIGHUP)
-
-    def handler_termination_signal(_signum: signal._SIGNUM, _frame: object) -> None:
-        # Neuter all signals so that we don't attempt a double shutdown
-        for signum in termination_signals:
-            signal.signal(signum, signal.SIG_IGN)
-        raise WatchdogShutdownError
-
-    for signum in termination_signals:
-        signal.signal(signum, handler_termination_signal)
 
     patterns, ignore_patterns = parse_patterns(args.patterns, args.ignore_patterns)
     command = [args.command]
@@ -778,14 +863,17 @@ def auto_restart(args: Namespace) -> None:
         debounce_interval=args.debounce_interval,
         restart_on_command_exit=args.restart_on_command_exit,
     )
-    handler.start()
     observer = observer_cls(timeout=args.timeout)
-    try:
-        observe_with(observer, handler, args.directories, recursive=args.recursive)
-    except WatchdogShutdownError:
-        pass
-    finally:
-        handler.stop()
+    # Handle termination signals by raising a semantic exception which will
+    # allow us to gracefully unwind and stop the observer and the subprocess
+    with _termination_signal_handlers():
+        handler.start()
+        try:
+            observe_with(observer, handler, args.directories, recursive=args.recursive)
+        except WatchdogShutdownError:
+            pass
+        finally:
+            handler.stop()
 
 
 class LogLevelError(Exception):
