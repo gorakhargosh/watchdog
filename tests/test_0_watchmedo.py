@@ -707,6 +707,22 @@ def test_generated_tricks_yaml_can_be_loaded(tmp_path, capsys):
     assert handler.ignore_patterns == ["**/version.py"]
 
 
+def test_schedule_tricks_without_options(tmp_path):
+    # A trick listed with no options is loaded as ``None`` by YAML.
+    tricks_file = tmp_path / "tricks.yaml"
+    tricks_file.write_text("tricks:\n- watchdog.tricks.LoggerTrick:\n")
+
+    config = watchmedo.load_config(str(tricks_file))
+    assert config["tricks"] == [{"watchdog.tricks.LoggerTrick": None}]
+    observer = Mock(spec=BaseObserver)
+    watchmedo.schedule_tricks(observer, config["tricks"], str(tmp_path), recursive=True)
+
+    assert observer.schedule.call_count == 1
+    handler = observer.schedule.call_args[0][0]
+    assert isinstance(handler, LoggerTrick)
+    assert handler.patterns is None
+
+
 def test_observe_with():
     observer = Mock(spec=BaseObserver)
     handler = FileSystemEventHandler()
