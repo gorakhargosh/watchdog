@@ -51,6 +51,9 @@ logger = logging.getLogger("fsevents")
 #: been the value baked into the stream since it was first created.
 DEFAULT_FSEVENTS_LATENCY: Seconds = 0.01
 
+# TODO: FSEvents pairs renames by inode/history flag so it does not use
+# MovePairer directly; out-of-order create/delete bursts need a normalizer.
+
 _EVENTS_LOST_FLAGS: tuple[tuple[str, str], ...] = (
     ("must_scan_subdirs", "must_scan_subdirs"),
     ("is_user_dropped", "user_dropped"),
@@ -450,7 +453,7 @@ class FSEventsObserver(BaseObserver):
 
     def schedule(
         self,
-        event_handler: FileSystemEventHandler,
+        event_handler: FileSystemEventHandler | None,
         path: str | Path,
         *,
         recursive: bool = False,

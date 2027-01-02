@@ -74,6 +74,8 @@ class WindowsApiEmitter(EventEmitter):
         self._reader: DirectoryChangeReader | None = None
         # The two halves of a rename are not guaranteed to reach one
         # get_events() batch, so the pairing outlives a queue_events() call.
+        # TODO: Reset _last_renamed_src_path on FILE_ACTION_OVERFLOW;
+        # adopt MovePairer[None, str] only if Windows needs cross-batch grace.
         self._last_renamed_src_path = ""
 
     def on_thread_start(self) -> None:
