@@ -690,6 +690,47 @@ tricks:
     assert checkpoint
 
 
+def test_add_to_sys_path_accepts_string(monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    watchmedo.add_to_sys_path("/some/project/src")
+    assert sys.path[0] == "/some/project/src"
+
+    watchmedo.add_to_sys_path(os.pathsep.join(["/a/b", "/c"]))
+    assert sys.path[:2] == ["/a/b", "/c"]
+
+
+def test_tricks_from_string_python_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    extra_dir = tmp_path / "extra"
+    extra_dir.mkdir()
+    tricks_file = tmp_path / "tricks.yaml"
+    tricks_file.write_text(
+        f"""
+python-path: {extra_dir}
+tricks:
+- watchdog.tricks.LoggerTrick:
+    patterns: ["**/*.py"]
+"""
+    )
+    args = watchmedo.cli.parse_args(["tricks-from", str(tricks_file)])
+
+    with patch("time.sleep", side_effect=WatchdogShutdownError):
+        watchmedo.tricks_from(args)
+
+    # The string python-path is added as one entry, not character by character.
+    assert sys.path[0] == str(extra_dir)
+
+
+def test_tricks_from_non_mapping_config(tmp_path):
+    tricks_file = tmp_path / "tricks.yaml"
+    tricks_file.write_text("- just\n- a\n- list\n")
+    args = watchmedo.cli.parse_args(["tricks-from", str(tricks_file)])
+
+    with pytest.raises(TypeError, match="expected a mapping"):
+        watchmedo.tricks_from(args)
+
+
 def test_generated_tricks_yaml_can_be_loaded(tmp_path, capsys):
     tricks_file = tmp_path / "tricks.yaml"
     args = watchmedo.cli.parse_args(["generate-tricks-yaml", "watchdog.tricks.LoggerTrick"])
