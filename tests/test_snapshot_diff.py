@@ -6,6 +6,7 @@ import pickle
 import stat
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -27,6 +28,54 @@ def wait():
         time.sleep(1.5)
     else:
         time.sleep(0.5)
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_detect_submicrosecond_mtime_change(tmp_path, renamed):
+    source = tmp_path / "source"
+    source.write_bytes(b"a")
+    timestamp = 1_700_000_000_000_000_000
+    os.utime(source, ns=(timestamp, timestamp))
+    before = source.stat()
+    ref = DirectorySnapshot(str(tmp_path))
+
+    target = source.rename(tmp_path / "target") if renamed else source
+    target.write_bytes(b"b")
+    os.utime(target, ns=(timestamp, timestamp + 100))
+    after = target.stat()
+    if before.st_mtime_ns == after.st_mtime_ns:
+        pytest.skip("filesystem does not preserve this submicrosecond timestamp change")
+    assert before.st_mtime == after.st_mtime
+
+    diff = DirectorySnapshotDiff(ref, DirectorySnapshot(str(tmp_path)))
+    assert diff.files_modified == [str(source)]
+    assert diff.files_moved == ([(str(source), str(target))] if renamed else [])
+
+
+@pytest.mark.parametrize(
+    ("ref_stat", "new_stat", "modified"),
+    [
+        ({"st_mtime": 1}, {"st_mtime": 1}, False),
+        ({"st_mtime": 1}, {"st_mtime": 2}, True),
+        ({"st_mtime": 1, "st_size": 0}, {"st_mtime": 1}, False),
+        ({"st_mtime": 1}, {"st_mtime": 1, "st_size": 0}, False),
+        ({"st_mtime": 1, "st_size": 0}, {"st_mtime": 1, "st_size": 1}, True),
+    ],
+)
+def test_custom_stat_with_optional_size(p, ref_stat, new_stat, modified):
+    """Only st_dev, st_ino, st_mode and st_mtime are needed from a custom stat function."""
+
+    def take_snapshot(fields):
+        def custom_stat(path):
+            st = os.stat(path)
+            return SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_mode=st.st_mode, **fields)
+
+        return DirectorySnapshot(p(), stat=custom_stat)
+
+    touch(p("file"))
+    diff = DirectorySnapshotDiff(take_snapshot(ref_stat), take_snapshot(new_stat))
+    assert diff.files_modified == ([p("file")] if modified else [])
+    assert diff.dirs_modified == ([p()] if modified else [])
 
 
 def test_pickle(p):
@@ -323,6 +372,23 @@ def test_empty_snapshot(p, ignore_device, reverse):
     assert sorted(getattr(diff, f"dirs_{kind}")) == sorted([p(""), p("b"), p("b", "c")])
 
 
+def test_snapshot_diff_respects_overridden_paths(p):
+    hidden = p("hidden")
+
+    class FilteredSnapshot(DirectorySnapshot):
+        @property
+        def paths(self):
+            return super().paths - {hidden}
+
+    touch(hidden)
+    touch(p("visible"))
+    full = DirectorySnapshot(p(""))
+    filtered = FilteredSnapshot(p(""))
+
+    assert DirectorySnapshotDiff(full, filtered).files_deleted == [hidden]
+    assert DirectorySnapshotDiff(filtered, full).files_created == [hidden]
+
+
 def test_attrib_on_chmod(p):
     touch(p("a"))
     mkdir(p("dir1"))
@@ -379,6 +445,19 @@ def _fake_snapshot(root: str, entries: dict[str, tuple]) -> DirectorySnapshot:
     snapshot = DirectorySnapshot(root, recursive=False, stat=stats.__getitem__, listdir=fake_listdir)
     snapshot._birthtimes.update(birthtimes)  # noqa: SLF001
     return snapshot
+
+
+def test_modified_file_rotated_over_an_existing_file(p: Any) -> None:
+    ref = _fake_snapshot(p(""), {"log": (42, 10, 1, False), "log.1": (43, 11, 1, False)})
+    # Append to log, rotate it to log.1, then start a new log. Both names still exist.
+    snapshot = _fake_snapshot(p(""), {"log": (44, 0, 2, False), "log.1": (42, 12, 2, False)})
+
+    diff = DirectorySnapshotDiff(ref, snapshot)
+
+    assert diff.files_moved == [(p("log"), p("log.1"))]
+    assert diff.files_created == [p("log")]
+    assert diff.files_deleted == [p("log.1")]
+    assert diff.files_modified == [p("log")]
 
 
 @pytest.mark.parametrize(

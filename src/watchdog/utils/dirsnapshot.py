@@ -79,8 +79,11 @@ class DirectorySnapshotDiff:
         *,
         ignore_device: bool = False,
     ) -> None:
-        created = snapshot.paths - ref.paths
-        deleted = ref.paths - snapshot.paths
+        # Only use the backing mappings for plain snapshots. Subclasses can override paths.
+        ref_paths = ref._stat_info if type(ref) is DirectorySnapshot else ref.paths  # noqa: SLF001
+        snapshot_paths = snapshot._stat_info if type(snapshot) is DirectorySnapshot else snapshot.paths  # noqa: SLF001
+        created = {path for path in snapshot_paths if path not in ref_paths}
+        deleted: set[bytes | str] = set()
 
         if ignore_device:
 
@@ -108,12 +111,46 @@ class DirectorySnapshotDiff:
 
             return True
 
+        def is_modified(ref_st: os.stat_result, new_st: os.stat_result) -> bool:
+            # Float mtimes can round distinct nanosecond timestamps to the same value.
+            ref_ns = getattr(ref_st, "st_mtime_ns", None)
+            new_ns = getattr(new_st, "st_mtime_ns", None)
+            if ref_ns is not None and new_ns is not None:
+                mtime_changed = ref_ns != new_ns
+            else:
+                mtime_changed = ref_st.st_mtime != new_st.st_mtime
+            if mtime_changed:
+                return True
+            try:
+                return ref_st.st_size != new_st.st_size
+            except AttributeError:
+                # Custom stat functions don't have to provide st_size.
+                return False
+
+        modified: set[bytes | str] = set()
+        attrib: set[bytes | str] = set()
+
+        def record_changes(old_path: bytes | str, new_path: bytes | str) -> None:
+            ref_st = ref.stat_info(old_path)
+            new_st = snapshot.stat_info(new_path)
+            if is_modified(ref_st, new_st):
+                modified.add(old_path)
+            if self.is_attrib_modified(ref_st, new_st):
+                attrib.add(old_path)
+
         # Paths present in both snapshots may refer to different entries even
         # when the inode has been reused. Treat those as replacements, too.
-        for path in ref.paths & snapshot.paths:
-            if get_inode(ref, path) != get_inode(snapshot, path) or not is_same_entry(path, path):
+        for path in ref_paths:
+            if path not in snapshot_paths:
+                deleted.add(path)
+            elif get_inode(ref, path) != get_inode(snapshot, path) or not is_same_entry(path, path):
                 created.add(path)
                 deleted.add(path)
+            else:
+                record_changes(path, path)
+
+        # Release any path sets returned by subclasses before grouping moves.
+        del ref_paths, snapshot_paths
 
         # find moved paths
         # Several paths can share an inode (hard links), so pair the deleted and
@@ -158,23 +195,7 @@ class DirectorySnapshotDiff:
         for old_path, new_path in moved:
             deleted.discard(old_path)
             created.discard(new_path)
-
-        # find modified paths
-        # first check paths that have not moved
-        modified: set[bytes | str] = set()
-        attrib: set[bytes | str] = set()
-        for path in ref.paths & snapshot.paths:
-            if get_inode(ref, path) == get_inode(snapshot, path) and is_same_entry(path, path):
-                if ref.mtime(path) != snapshot.mtime(path) or ref.size(path) != snapshot.size(path):
-                    modified.add(path)
-                if self.is_attrib_modified(ref.stat_info(path), snapshot.stat_info(path)):
-                    attrib.add(path)
-
-        for old_path, new_path in moved:
-            if ref.mtime(old_path) != snapshot.mtime(new_path) or ref.size(old_path) != snapshot.size(new_path):
-                modified.add(old_path)
-            if self.is_attrib_modified(ref.stat_info(old_path), snapshot.stat_info(new_path)):
-                attrib.add(old_path)
+            record_changes(old_path, new_path)
 
         self._dirs_created = [path for path in created if snapshot.isdir(path)]
         self._dirs_deleted = [path for path in deleted if ref.isdir(path)]

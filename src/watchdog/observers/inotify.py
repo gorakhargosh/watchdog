@@ -117,9 +117,10 @@ from watchdog.utils.flush import wait_for_flush
 from watchdog.utils.watch_tree import INVALID_WATCH_DESCRIPTOR, DirNode, WatchTree
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
     from pathlib import Path
 
+    import watchdog.utils.supervisor
     from watchdog.events import FileSystemEventCtor
     from watchdog.observers.api import EventQueue, ObservedWatch
     from watchdog.utils import Seconds
@@ -547,7 +548,21 @@ class InotifyWatchGroup(WatchCallback):
             return
         event_mask = self._mask_for_path(path)
         try:
-            wd = self._inotify_fd.add_callback(path, event_mask, self._callback, self._id)
+            wd = self._inotify_fd.add_callback(path, event_mask, self._callback, self._id, idempotent=True)
+            existing = self._tree.nodes_by_wd.get(wd)
+            if existing is not None:
+                existing_path = self._tree.path_of_node(existing)
+                # A detached node can remain in nodes_by_wd while its IN_DELETE
+                # is queued. In that case the descriptor was reused for a new
+                # directory, so it must be inserted into the tree again.
+                if existing_path is not None:
+                    if existing_path != path:
+                        # A recursive walk can discover a directory that was already
+                        # watched at its old path while the IN_MOVED_TO event is
+                        # still queued. Move the existing node now: the source event
+                        # can be dispatched by another inotify callback later.
+                        self._move_watches(existing_path, path)
+                    return
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
@@ -841,10 +856,16 @@ class InotifyObserver(BaseObserver):
     resource-limit errors are therefore raised by :meth:`schedule`.
     """
 
-    def __init__(self, *, timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT, generate_full_events: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: Seconds = DEFAULT_OBSERVER_TIMEOUT,
+        generate_full_events: bool = False,
+        restart_policy: watchdog.utils.supervisor.RestartPolicy | None = None,
+    ) -> None:
         self._inotify_fd: InotifyFD | None = None
         cls = InotifyFullEmitter if generate_full_events else InotifyEmitter
-        super().__init__(cls, timeout=timeout)
+        super().__init__(cls, timeout=timeout, restart_policy=restart_policy)
 
     def schedule(
         self,
@@ -852,7 +873,7 @@ class InotifyObserver(BaseObserver):
         path: str | Path,
         *,
         recursive: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
     ) -> ObservedWatch:
         # Empty observers need neither a kernel instance nor a reader thread.
@@ -863,6 +884,7 @@ class InotifyObserver(BaseObserver):
                 inotify_fd = InotifyFD()
                 inotify_fd.start()
                 self._inotify_fd = inotify_fd
+                # TODO: Recreate shared InotifyFD on revival if it fails with a recoverable OSError.
                 self._emitter_kwargs["inotify_fd"] = inotify_fd
             return super().schedule(
                 event_handler,

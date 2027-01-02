@@ -17,4 +17,5 @@ API Reference
    api/utils_dirsnapshot
    api/utils_errors
    api/utils_event_debouncer
+   api/utils_supervisor
    api/tricks
