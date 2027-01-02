@@ -757,9 +757,10 @@ def auto_restart(args: Namespace) -> None:
         termination_signals.add(signal.SIGHUP)
 
     def handler_termination_signal(_signum: signal._SIGNUM, _frame: object) -> None:
-        # Neuter all signals so that we don't attempt a double shutdown
+        # Neuter all signals so that we don't attempt a double shutdown.
+        # Not with SIG_IGN: a process restarted meanwhile would inherit it.
         for signum in termination_signals:
-            signal.signal(signum, signal.SIG_IGN)
+            signal.signal(signum, lambda _signum, _frame: None)
         raise WatchdogShutdownError
 
     for signum in termination_signals:
@@ -786,6 +787,10 @@ def auto_restart(args: Namespace) -> None:
         pass
     finally:
         handler.stop()
+
+    # No process can be started anymore, and SIG_IGN lasts until the interpreter exits.
+    for signum in termination_signals:
+        signal.signal(signum, signal.SIG_IGN)
 
 
 class LogLevelError(Exception):
